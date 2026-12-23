@@ -21,7 +21,8 @@ local config = {
 	stackRadius = 28,
 	baitClaimCooldown = 0.55,
 	trapFarmOffset = Vector3.new(0, 10000, 0),
-	autoTrapRadius = 2,
+	autoTrapRadius = 1,
+	autoTrapHoldDuration = 1,
 	autoTrapCooldown = 0.25,
 	speedBoostAmount = 50,
 	flySpeed = 85,
@@ -35,6 +36,7 @@ local cachedBaitsFolder
 local cachedCharsFolder
 local usernameCache = {}
 local baitClaimExpiry = {}
+local ratTrapDwellStart = {}
 
 local scriptDestroyed = false
 local connections = {}
@@ -361,7 +363,32 @@ local function fireStealPrompt(prompt)
 	return okHold
 end
 
-local function fireOwnBaitSnap(ownBaitModel, ownBaitPos)
+local function fireOwnBaitSnap(ownBaitModel, ownBaitPos, targetRat, targetChar)
+	local sentRemote = false
+	local bridgeFolder = ReplicatedStorage:FindFirstChild("ffrostflame_bridgenet2@1.0.0")
+	local dataRemote = bridgeFolder and bridgeFolder:FindFirstChild("dataRemoteEvent")
+	if dataRemote and dataRemote:IsA("RemoteEvent") then
+		local payloads = {
+			{ "RequestSnap", targetRat and targetRat.UserId or LocalPlayer.UserId },
+			{ "RequestSnap", targetChar or ownBaitModel },
+			{ "RequestSnap" },
+		}
+		for _, args in ipairs(payloads) do
+			local ok = pcall(function()
+				dataRemote:FireServer(table.unpack(args))
+			end)
+			if not ok and fireserver then
+				ok = pcall(function()
+					fireserver(dataRemote, table.unpack(args))
+				end)
+			end
+			if ok then
+				sentRemote = true
+				break
+			end
+		end
+	end
+
 	local prompt = findPromptInRoot(ownBaitModel, ownBaitPos, 45)
 	if not prompt then
 		local baitsFolder = getRuntimeFolder("Baits")
@@ -371,13 +398,7 @@ local function fireOwnBaitSnap(ownBaitModel, ownBaitPos)
 		fireStealPrompt(prompt)
 	end
 
-	local bridgeFolder = ReplicatedStorage:FindFirstChild("ffrostflame_bridgenet2@1.0.0")
-	local dataRemote = bridgeFolder and bridgeFolder:FindFirstChild("dataRemoteEvent")
-	if dataRemote and dataRemote:IsA("RemoteEvent") and fireserver then
-		pcall(function()
-			fireserver(dataRemote, "Snap", LocalPlayer.UserId)
-		end)
-	end
+	return sentRemote or (prompt ~= nil)
 end
 
 local function isPromptOwnedByBlockedUser(prompt)
@@ -1433,7 +1454,7 @@ local function addConfigBox(parentList, order, labelText, initialValue, onApply)
 	end))
 end
 
-local autoTrapList = makeCollapsibleSection(farmingPage, "Farming", 3, "Auto Activate Trap (2)", true, 82)
+local autoTrapList = makeCollapsibleSection(farmingPage, "Farming", 3, "Auto Activate Trap (3)", true, 118)
 
 local autoTrapBtn = Instance.new("TextButton")
 autoTrapBtn.LayoutOrder = 1
@@ -1448,6 +1469,7 @@ Instance.new("UICorner", autoTrapBtn).CornerRadius = UDim.new(0, 6)
 
 local function setAutoActivateTrap(enabled)
 	autoActivateTrapEnabled = enabled
+	table.clear(ratTrapDwellStart)
 	autoTrapBtn.Text = autoActivateTrapEnabled and "🟢 Auto Activate Trap ON" or "🔴 Auto Activate Trap OFF"
 	autoTrapBtn.BackgroundColor3 = autoActivateTrapEnabled and Color3.fromRGB(0, 165, 70) or Color3.fromRGB(115, 35, 35)
 end
@@ -1462,6 +1484,10 @@ end))
 
 addConfigBox(autoTrapList, 2, "Snap Dist (studs)", config.autoTrapRadius, function(v)
 	config.autoTrapRadius = math.clamp(v, 0.5, 25)
+end)
+
+addConfigBox(autoTrapList, 3, "Hold Time (s)", config.autoTrapHoldDuration, function(v)
+	config.autoTrapHoldDuration = math.clamp(v, 0.1, 10)
 end)
 
 local configPage = pages.Configuration
@@ -1887,6 +1913,7 @@ trackConnection(LocalPlayer:GetPropertyChangedSignal("Team"):Connect(function()
 		return
 	end
 	refreshTeamVisualLocks()
+	table.clear(ratTrapDwellStart)
 	if not isOnTeam("Traps") and autoActivateTrapEnabled then
 		setAutoActivateTrap(false)
 	end
@@ -2130,6 +2157,7 @@ destroyAllScriptFeatures = function()
 	setInstaTeleport(false)
 	setAutoActivateTrap(false)
 	table.clear(baitClaimExpiry)
+	table.clear(ratTrapDwellStart)
 
 	ratVisualsEnabled = false
 	ratHighlightEnabled = false
@@ -2169,6 +2197,7 @@ trackConnection(LocalPlayer.CharacterAdded:Connect(function()
 	end
 	table.clear(savedPartCollisions)
 	table.clear(baitClaimExpiry)
+	table.clear(ratTrapDwellStart)
 	originLockActive = false
 	sessionOriginCFrame = nil
 	returningFromSteal = false
@@ -2268,27 +2297,50 @@ trackConnection(RunService.Heartbeat:Connect(function()
 
 	local now = os.clock()
 
-	if autoActivateTrapEnabled and isOnTeam("Traps") and (now - lastAutoTrapFire >= config.autoTrapCooldown) then
+	if autoActivateTrapEnabled and isOnTeam("Traps") then
 		local baitsFolder = getRuntimeFolder("Baits")
 		local charsFolder = getRuntimeFolder("Characters")
 		local ownBaitModel, ownBaitCF = findBaitForUserId(LocalPlayer.UserId, baitsFolder, true)
 		if ownBaitCF then
-			local triggered = false
+			local activeIds = {}
+			local readyRat
+			local readyChar
+
 			for _, plr in ipairs(Players:GetPlayers()) do
-				if plr ~= LocalPlayer and not isBlockedPlayer(plr) then
+				if plr ~= LocalPlayer and not isBlockedPlayer(plr) and plr.Team and plr.Team.Name == "Rats" then
 					local charModel = findRuntimeCharacterForPlayer(plr, charsFolder)
 					local cf = getModelCFrame(charModel)
 					if cf and (cf.Position - ownBaitCF.Position).Magnitude <= config.autoTrapRadius then
-						triggered = true
-						break
+						activeIds[plr.UserId] = true
+						local startedAt = ratTrapDwellStart[plr.UserId]
+						if not startedAt then
+							ratTrapDwellStart[plr.UserId] = now
+						elseif (now - startedAt) >= config.autoTrapHoldDuration and not readyRat then
+							readyRat = plr
+							readyChar = charModel
+						end
+					else
+						ratTrapDwellStart[plr.UserId] = nil
 					end
 				end
 			end
-			if triggered then
-				lastAutoTrapFire = now
-				fireOwnBaitSnap(ownBaitModel, ownBaitCF.Position)
+
+			for uid in pairs(ratTrapDwellStart) do
+				if not activeIds[uid] then
+					ratTrapDwellStart[uid] = nil
+				end
 			end
+
+			if readyRat and (now - lastAutoTrapFire >= config.autoTrapCooldown) then
+				lastAutoTrapFire = now
+				ratTrapDwellStart[readyRat.UserId] = nil
+				fireOwnBaitSnap(ownBaitModel, ownBaitCF.Position, readyRat, readyChar)
+			end
+		else
+			table.clear(ratTrapDwellStart)
 		end
+	else
+		table.clear(ratTrapDwellStart)
 	end
 
 	if stealMode == nil or returningFromSteal then
