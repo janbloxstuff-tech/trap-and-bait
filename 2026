@@ -24,7 +24,6 @@ local config = {
 	autoTrapRadius = 1,
 	autoTrapHoldDuration = 1,
 	autoTrapCooldown = 0.25,
-	requestStateCooldown = 1.0,
 	speedBoostAmount = 50,
 	flySpeed = 85,
 	baitListInterval = 0.75,
@@ -63,7 +62,6 @@ local antiAfkConnection
 local instaTeleportEnabled = true
 local autoActivateTrapEnabled = false
 local lastAutoTrapFire = 0
-local lastRequestStateFire = 0
 
 local function trackConnection(conn)
 	if conn then
@@ -289,6 +287,16 @@ local function findRuntimeCharacterForPlayer(plr, charsFolder)
 	return plr.Character
 end
 
+local function isCharacterRagdolled(charModel, plr)
+	if charModel and charModel:GetAttribute("Ragdolled") == true then
+		return true
+	end
+	if plr and plr.Character and plr.Character ~= charModel and plr.Character:GetAttribute("Ragdolled") == true then
+		return true
+	end
+	return false
+end
+
 local function findPromptInRoot(root, originPos, maxDist)
 	if not root then
 		return nil
@@ -423,7 +431,7 @@ local function notify(msg)
 	end
 	lastNotifyTime = now
 
-	local screenGui = LocalPlayer:FindFirstChild("PlayerGui") and LocalPlayer.PlayerGui:FindFirstChild("TrapAndBaitGUI")
+	local screenGui = LocalPlayer:FindFirstChild("PlayerGui") and LocalPlayer:FindFirstChild("TrapAndBaitGUI")
 	if not screenGui then
 		return
 	end
@@ -452,13 +460,6 @@ local function fireRequestStateChange(argsTable)
 	if scriptDestroyed then
 		return false
 	end
-	local now = os.clock()
-	local remaining = (lastRequestStateFire + config.requestStateCooldown) - now
-	if remaining > 0 then
-		notify(string.format("STATE COOLDOWN %.1fs", remaining))
-		return false
-	end
-	lastRequestStateFire = now
 	local ok = fireBridgeBatch("RequestStateChange", argsTable or {})
 	if not ok then
 		notify("REMOTE NOT FOUND")
@@ -1524,14 +1525,10 @@ addConfigBox(autoTrapList, 3, "Hold Time (s)", config.autoTrapHoldDuration, func
 	config.autoTrapHoldDuration = math.clamp(v, 0.1, 10)
 end)
 
-local requestStateList = makeCollapsibleSection(farmingPage, "Farming", 5, "Request State List (3)", true, 118)
-
-addConfigBox(requestStateList, 1, "Cooldown (s)", config.requestStateCooldown, function(v)
-	config.requestStateCooldown = math.clamp(v, 0.1, 30)
-end)
+local requestStateList = makeCollapsibleSection(farmingPage, "Farming", 5, "Request State List (2)", true, 82)
 
 local stateEmptyBtn = Instance.new("TextButton")
-stateEmptyBtn.LayoutOrder = 2
+stateEmptyBtn.LayoutOrder = 1
 stateEmptyBtn.Size = UDim2.new(1, 0, 0, 34)
 stateEmptyBtn.BackgroundColor3 = Color3.fromRGB(45, 95, 165)
 stateEmptyBtn.Text = "State Change (Empty)"
@@ -1542,7 +1539,7 @@ stateEmptyBtn.Parent = requestStateList
 Instance.new("UICorner", stateEmptyBtn).CornerRadius = UDim.new(0, 6)
 
 local stateTrueBtn = Instance.new("TextButton")
-stateTrueBtn.LayoutOrder = 3
+stateTrueBtn.LayoutOrder = 2
 stateTrueBtn.Size = UDim2.new(1, 0, 0, 34)
 stateTrueBtn.BackgroundColor3 = Color3.fromRGB(45, 135, 85)
 stateTrueBtn.Text = "State Change (True)"
@@ -2226,7 +2223,6 @@ destroyAllScriptFeatures = function()
 	setAntiAfk(false)
 	setInstaTeleport(false)
 	setAutoActivateTrap(false)
-	lastRequestStateFire = 0
 	table.clear(baitClaimExpiry)
 	table.clear(ratTrapDwellStart)
 
@@ -2269,7 +2265,6 @@ trackConnection(LocalPlayer.CharacterAdded:Connect(function()
 	table.clear(savedPartCollisions)
 	table.clear(baitClaimExpiry)
 	table.clear(ratTrapDwellStart)
-	lastRequestStateFire = 0
 	originLockActive = false
 	sessionOriginCFrame = nil
 	returningFromSteal = false
@@ -2381,18 +2376,22 @@ trackConnection(RunService.Heartbeat:Connect(function()
 			for _, plr in ipairs(Players:GetPlayers()) do
 				if plr ~= LocalPlayer and not isBlockedPlayer(plr) and plr.Team and plr.Team.Name == "Rats" then
 					local charModel = findRuntimeCharacterForPlayer(plr, charsFolder)
-					local cf = getModelCFrame(charModel)
-					if cf and (cf.Position - ownBaitCF.Position).Magnitude <= config.autoTrapRadius then
-						activeIds[plr.UserId] = true
-						local startedAt = ratTrapDwellStart[plr.UserId]
-						if not startedAt then
-							ratTrapDwellStart[plr.UserId] = now
-						elseif (now - startedAt) >= config.autoTrapHoldDuration and not readyRat then
-							readyRat = plr
-							readyChar = charModel
-						end
-					else
+					if isCharacterRagdolled(charModel, plr) then
 						ratTrapDwellStart[plr.UserId] = nil
+					else
+						local cf = getModelCFrame(charModel)
+						if cf and (cf.Position - ownBaitCF.Position).Magnitude <= config.autoTrapRadius then
+							activeIds[plr.UserId] = true
+							local startedAt = ratTrapDwellStart[plr.UserId]
+							if not startedAt then
+								ratTrapDwellStart[plr.UserId] = now
+							elseif (now - startedAt) >= config.autoTrapHoldDuration and not readyRat then
+								readyRat = plr
+								readyChar = charModel
+							end
+						else
+							ratTrapDwellStart[plr.UserId] = nil
+						end
 					end
 				end
 			end
