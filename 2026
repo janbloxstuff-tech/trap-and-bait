@@ -24,6 +24,7 @@ local config = {
 	autoTrapRadius = 1,
 	autoTrapHoldDuration = 1,
 	autoTrapCooldown = 0.25,
+	requestStateCooldown = 1.0,
 	speedBoostAmount = 50,
 	flySpeed = 85,
 	baitListInterval = 0.75,
@@ -62,6 +63,7 @@ local antiAfkConnection
 local instaTeleportEnabled = true
 local autoActivateTrapEnabled = false
 local lastAutoTrapFire = 0
+local lastRequestStateFire = 0
 
 local function trackConnection(conn)
 	if conn then
@@ -363,30 +365,40 @@ local function fireStealPrompt(prompt)
 	return okHold
 end
 
-local function fireOwnBaitSnap(ownBaitModel, ownBaitPos, targetRat, targetChar)
-	local sentRemote = false
+local function getBridgeRemote()
 	local bridgeFolder = ReplicatedStorage:FindFirstChild("ffrostflame_bridgenet2@1.0.0")
 	local dataRemote = bridgeFolder and bridgeFolder:FindFirstChild("dataRemoteEvent")
 	if dataRemote and dataRemote:IsA("RemoteEvent") then
-		local batchPayload = {
-			{
-				Function = "RequestSnap",
-				Args = {},
-			},
-			"\xEB",
-		}
-		local ok = pcall(function()
-			dataRemote:FireServer(batchPayload)
-		end)
-		if not ok and fireserver then
-			ok = pcall(function()
-				fireserver(dataRemote, batchPayload)
-			end)
-		end
-		if ok then
-			sentRemote = true
-		end
+		return dataRemote
 	end
+	return nil
+end
+
+local function fireBridgeBatch(funcName, argsTable)
+	local dataRemote = getBridgeRemote()
+	if not dataRemote then
+		return false
+	end
+	local batchPayload = {
+		{
+			Function = funcName,
+			Args = argsTable or {},
+		},
+		"\xEB",
+	}
+	local ok = pcall(function()
+		dataRemote:FireServer(batchPayload)
+	end)
+	if not ok and fireserver then
+		ok = pcall(function()
+			fireserver(dataRemote, batchPayload)
+		end)
+	end
+	return ok
+end
+
+local function fireOwnBaitSnap(ownBaitModel, ownBaitPos, targetRat, targetChar)
+	local sentRemote = fireBridgeBatch("RequestSnap", {})
 
 	local prompt = findPromptInRoot(ownBaitModel, ownBaitPos, 45)
 	if not prompt then
@@ -398,6 +410,60 @@ local function fireOwnBaitSnap(ownBaitModel, ownBaitPos, targetRat, targetChar)
 	end
 
 	return sentRemote or (prompt ~= nil)
+end
+
+local lastNotifyTime = 0
+local function notify(msg)
+	if scriptDestroyed then
+		return
+	end
+	local now = os.clock()
+	if now - lastNotifyTime < 1.2 then
+		return
+	end
+	lastNotifyTime = now
+
+	local screenGui = LocalPlayer:FindFirstChild("PlayerGui") and LocalPlayer.PlayerGui:FindFirstChild("TrapAndBaitGUI")
+	if not screenGui then
+		return
+	end
+
+	local banner = Instance.new("TextLabel")
+	banner.Size = UDim2.new(0.56, 0, 0.065, 0)
+	banner.Position = UDim2.new(0.22, 0, 0.075, 0)
+	banner.BackgroundColor3 = Color3.fromRGB(170, 0, 0)
+	banner.Text = msg
+	banner.TextColor3 = Color3.new(1, 1, 1)
+	banner.Font = Enum.Font.GothamBold
+	banner.TextScaled = true
+	banner.BackgroundTransparency = 0.15
+	banner.ZIndex = 30
+	banner.Parent = screenGui
+	Instance.new("UICorner", banner).CornerRadius = UDim.new(0, 10)
+
+	task.delay(3, function()
+		if banner and banner.Parent then
+			banner:Destroy()
+		end
+	end)
+end
+
+local function fireRequestStateChange(argsTable)
+	if scriptDestroyed then
+		return false
+	end
+	local now = os.clock()
+	local remaining = (lastRequestStateFire + config.requestStateCooldown) - now
+	if remaining > 0 then
+		notify(string.format("STATE COOLDOWN %.1fs", remaining))
+		return false
+	end
+	lastRequestStateFire = now
+	local ok = fireBridgeBatch("RequestStateChange", argsTable or {})
+	if not ok then
+		notify("REMOTE NOT FOUND")
+	end
+	return ok
 end
 
 local function isPromptOwnedByBlockedUser(prompt)
@@ -574,37 +640,6 @@ titleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
 titleLabel.Font = Enum.Font.GothamBold
 titleLabel.TextSize = 14
 titleLabel.Parent = frame
-
-local lastNotifyTime = 0
-local function notify(msg)
-	if scriptDestroyed then
-		return
-	end
-	local now = os.clock()
-	if now - lastNotifyTime < 1.2 then
-		return
-	end
-	lastNotifyTime = now
-
-	local banner = Instance.new("TextLabel")
-	banner.Size = UDim2.new(0.56, 0, 0.065, 0)
-	banner.Position = UDim2.new(0.22, 0, 0.075, 0)
-	banner.BackgroundColor3 = Color3.fromRGB(170, 0, 0)
-	banner.Text = msg
-	banner.TextColor3 = Color3.new(1, 1, 1)
-	banner.Font = Enum.Font.GothamBold
-	banner.TextScaled = true
-	banner.BackgroundTransparency = 0.15
-	banner.ZIndex = 30
-	banner.Parent = screenGui
-	Instance.new("UICorner", banner).CornerRadius = UDim.new(0, 10)
-
-	task.delay(3, function()
-		if banner and banner.Parent then
-			banner:Destroy()
-		end
-	end)
-end
 
 local tabBar = Instance.new("Frame")
 tabBar.Name = "TabBar"
@@ -1489,6 +1524,42 @@ addConfigBox(autoTrapList, 3, "Hold Time (s)", config.autoTrapHoldDuration, func
 	config.autoTrapHoldDuration = math.clamp(v, 0.1, 10)
 end)
 
+local requestStateList = makeCollapsibleSection(farmingPage, "Farming", 5, "Request State List (3)", true, 118)
+
+addConfigBox(requestStateList, 1, "Cooldown (s)", config.requestStateCooldown, function(v)
+	config.requestStateCooldown = math.clamp(v, 0.1, 30)
+end)
+
+local stateEmptyBtn = Instance.new("TextButton")
+stateEmptyBtn.LayoutOrder = 2
+stateEmptyBtn.Size = UDim2.new(1, 0, 0, 34)
+stateEmptyBtn.BackgroundColor3 = Color3.fromRGB(45, 95, 165)
+stateEmptyBtn.Text = "State Change (Empty)"
+stateEmptyBtn.TextColor3 = Color3.new(1, 1, 1)
+stateEmptyBtn.Font = Enum.Font.GothamBold
+stateEmptyBtn.TextSize = 11
+stateEmptyBtn.Parent = requestStateList
+Instance.new("UICorner", stateEmptyBtn).CornerRadius = UDim.new(0, 6)
+
+local stateTrueBtn = Instance.new("TextButton")
+stateTrueBtn.LayoutOrder = 3
+stateTrueBtn.Size = UDim2.new(1, 0, 0, 34)
+stateTrueBtn.BackgroundColor3 = Color3.fromRGB(45, 135, 85)
+stateTrueBtn.Text = "State Change (True)"
+stateTrueBtn.TextColor3 = Color3.new(1, 1, 1)
+stateTrueBtn.Font = Enum.Font.GothamBold
+stateTrueBtn.TextSize = 11
+stateTrueBtn.Parent = requestStateList
+Instance.new("UICorner", stateTrueBtn).CornerRadius = UDim.new(0, 6)
+
+trackConnection(stateEmptyBtn.MouseButton1Click:Connect(function()
+	fireRequestStateChange({})
+end))
+
+trackConnection(stateTrueBtn.MouseButton1Click:Connect(function()
+	fireRequestStateChange({ true })
+end))
+
 local configPage = pages.Configuration
 
 local stealConfigList = makeCollapsibleSection(configPage, "Configuration", 1, "Steal List (4)", true, 154)
@@ -2155,6 +2226,7 @@ destroyAllScriptFeatures = function()
 	setAntiAfk(false)
 	setInstaTeleport(false)
 	setAutoActivateTrap(false)
+	lastRequestStateFire = 0
 	table.clear(baitClaimExpiry)
 	table.clear(ratTrapDwellStart)
 
@@ -2197,6 +2269,7 @@ trackConnection(LocalPlayer.CharacterAdded:Connect(function()
 	table.clear(savedPartCollisions)
 	table.clear(baitClaimExpiry)
 	table.clear(ratTrapDwellStart)
+	lastRequestStateFire = 0
 	originLockActive = false
 	sessionOriginCFrame = nil
 	returningFromSteal = false
