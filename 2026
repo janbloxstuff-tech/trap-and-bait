@@ -368,24 +368,23 @@ local function fireOwnBaitSnap(ownBaitModel, ownBaitPos, targetRat, targetChar)
 	local bridgeFolder = ReplicatedStorage:FindFirstChild("ffrostflame_bridgenet2@1.0.0")
 	local dataRemote = bridgeFolder and bridgeFolder:FindFirstChild("dataRemoteEvent")
 	if dataRemote and dataRemote:IsA("RemoteEvent") then
-		local payloads = {
-			{ "RequestSnap", targetRat and targetRat.UserId or LocalPlayer.UserId },
-			{ "RequestSnap", targetChar or ownBaitModel },
-			{ "RequestSnap" },
+		local batchPayload = {
+			{
+				Function = "RequestSnap",
+				Args = {},
+			},
+			"\xEB",
 		}
-		for _, args in ipairs(payloads) do
-			local ok = pcall(function()
-				dataRemote:FireServer(table.unpack(args))
+		local ok = pcall(function()
+			dataRemote:FireServer(batchPayload)
+		end)
+		if not ok and fireserver then
+			ok = pcall(function()
+				fireserver(dataRemote, batchPayload)
 			end)
-			if not ok and fireserver then
-				ok = pcall(function()
-					fireserver(dataRemote, table.unpack(args))
-				end)
-			end
-			if ok then
-				sentRemote = true
-				break
-			end
+		end
+		if ok then
+			sentRemote = true
 		end
 	end
 
