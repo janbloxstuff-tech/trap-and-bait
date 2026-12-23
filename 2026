@@ -18,12 +18,14 @@ local config = {
 	stealFireInterval = 0.03,
 	stealCooldown = 0.35,
 	maxStealRange = 5000,
-	stackRadius = 28,
 	baitClaimCooldown = 0.55,
 	trapFarmOffset = Vector3.new(0, 10000, 0),
 	autoTrapRadius = 1,
 	autoTrapHoldDuration = 1,
 	autoTrapCooldown = 0.25,
+	ratStillThreshold = 0.2,
+	ratMoveSpeedThreshold = 1.25,
+	ratPredictionLead = 0.12,
 	speedBoostAmount = 50,
 	flySpeed = 85,
 	baitListInterval = 0.75,
@@ -37,6 +39,8 @@ local cachedCharsFolder
 local usernameCache = {}
 local baitClaimExpiry = {}
 local ratTrapDwellStart = {}
+local ratLastPos = {}
+local ratLastMoveTime = {}
 
 local scriptDestroyed = false
 local connections = {}
@@ -61,6 +65,8 @@ local antiAfkEnabled = false
 local antiAfkConnection
 local instaTeleportEnabled = true
 local autoActivateTrapEnabled = false
+local autoStateChangeEnabled = false
+local shieldEmptyActive = false
 local lastAutoTrapFire = 0
 
 local function trackConnection(conn)
@@ -210,6 +216,19 @@ local function getModelCFrame(item)
 	return nil
 end
 
+local function getModelVelocity(item)
+	if not item then
+		return Vector3.zero
+	end
+	local part
+	if item:IsA("BasePart") then
+		part = item
+	elseif item:IsA("Model") then
+		part = item.PrimaryPart or item:FindFirstChild("HumanoidRootPart") or item:FindFirstChildWhichIsA("BasePart", true)
+	end
+	return part and part.AssemblyLinearVelocity or Vector3.zero
+end
+
 local function getAdorneePart(item)
 	if not item then
 		return nil
@@ -295,6 +314,38 @@ local function isCharacterRagdolled(charModel, plr)
 		return true
 	end
 	return false
+end
+
+local function hasShieldAttribute(charModel, plr)
+	if charModel and charModel:GetAttribute("Shield") == true then
+		return true
+	end
+	if plr and plr.Character and plr.Character ~= charModel and plr.Character:GetAttribute("Shield") == true then
+		return true
+	end
+	if plr and plr:GetAttribute("Shield") == true then
+		return true
+	end
+	return false
+end
+
+local function getStealSpeedBonus(charModel, plr)
+	local bonus = 0
+	local sources = { charModel, plr and plr.Character, plr, LocalPlayer.Character, LocalPlayer }
+	for _, src in ipairs(sources) do
+		if src then
+			local val = src:GetAttribute("StealSpeed")
+			if type(val) == "number" and val > bonus then
+				bonus = val
+			end
+		end
+	end
+	return math.clamp(bonus, 0, 5)
+end
+
+local function getPredictedHoldDuration(baseHold, charModel, plr)
+	local speedBonus = getStealSpeedBonus(charModel, plr)
+	return math.max(0.05, (baseHold or config.autoTrapHoldDuration) - speedBonus)
 end
 
 local function findPromptInRoot(root, originPos, maxDist)
@@ -456,8 +507,13 @@ local function notify(msg)
 	end)
 end
 
-local function fireRequestStateChange(argsTable)
+local function fireRequestStateChange(argsTable, bypassTeamCheck)
 	if scriptDestroyed then
+		return false
+	end
+	local isEmptyPayload = (type(argsTable) ~= "table" or #argsTable == 0)
+	if isEmptyPayload and not bypassTeamCheck and not isOnTeam("Players") then
+		notify("PLAYERS TEAM ONLY")
 		return false
 	end
 	local ok = fireBridgeBatch("RequestStateChange", argsTable or {})
@@ -465,57 +521,6 @@ local function fireRequestStateChange(argsTable)
 		notify("REMOTE NOT FOUND")
 	end
 	return ok
-end
-
-local function isPromptOwnedByBlockedUser(prompt)
-	local cur = prompt and prompt.Parent
-	while cur and cur ~= workspace do
-		local uid = cur:GetAttribute("UserId")
-		if uid ~= nil and isBlockedUserId(uid) then
-			return true
-		end
-		cur = cur.Parent
-	end
-	return false
-end
-
-local function fireStackedPromptsAround(originPos, radius, now)
-	local baitsFolder = getRuntimeFolder("Baits")
-	if not baitsFolder then
-		return 0
-	end
-
-	local fired = 0
-	for _, desc in ipairs(baitsFolder:GetDescendants()) do
-		if desc:IsA("ProximityPrompt") and desc.Name ~= "GiftPrompt" and not isPromptOwnedByBlockedUser(desc) then
-			local parentObj = desc.Parent
-			if parentObj and parentObj:IsA("Attachment") then
-				parentObj = parentObj.Parent
-			end
-			local pos = originPos
-			local key
-			if parentObj and parentObj:IsA("BasePart") then
-				pos = parentObj.Position
-				key = "prompt:" .. parentObj:GetDebugId()
-			elseif parentObj and parentObj:IsA("Model") then
-				local cf = getModelCFrame(parentObj)
-				if cf then
-					pos = cf.Position
-				end
-				key = "prompt:" .. parentObj:GetDebugId()
-			end
-			if (pos - originPos).Magnitude <= radius and not isBaitClaimCoolingDown(key, now) then
-				if fireStealPrompt(desc) then
-					markBaitClaimed(key, config.baitClaimCooldown)
-					fired += 1
-				end
-				if fired >= 16 then
-					break
-				end
-			end
-		end
-	end
-	return fired
 end
 
 local function getGiftPrompt(charModel)
@@ -976,9 +981,6 @@ local function acquireStealTarget(specificEntry, saveReturn)
 
 	if activeStealPrompt and fireStealPrompt(activeStealPrompt) then
 		markBaitClaimed(activeStealBaitKey, config.baitClaimCooldown)
-	end
-	if not specificEntry then
-		fireStackedPromptsAround(snapPos, config.stackRadius, os.clock())
 	end
 	lastStealFire = os.clock()
 
@@ -1527,16 +1529,29 @@ end)
 
 local requestStateList = makeCollapsibleSection(farmingPage, "Farming", 5, "Request State List (2)", true, 82)
 
-local stateEmptyBtn = Instance.new("TextButton")
-stateEmptyBtn.LayoutOrder = 1
-stateEmptyBtn.Size = UDim2.new(1, 0, 0, 34)
-stateEmptyBtn.BackgroundColor3 = Color3.fromRGB(45, 95, 165)
-stateEmptyBtn.Text = "State Change (Empty)"
-stateEmptyBtn.TextColor3 = Color3.new(1, 1, 1)
-stateEmptyBtn.Font = Enum.Font.GothamBold
-stateEmptyBtn.TextSize = 11
-stateEmptyBtn.Parent = requestStateList
-Instance.new("UICorner", stateEmptyBtn).CornerRadius = UDim.new(0, 6)
+local autoStateBtn = Instance.new("TextButton")
+autoStateBtn.LayoutOrder = 1
+autoStateBtn.Size = UDim2.new(1, 0, 0, 34)
+autoStateBtn.BackgroundColor3 = Color3.fromRGB(115, 35, 35)
+autoStateBtn.Text = "🔴 Auto State Change OFF"
+autoStateBtn.TextColor3 = Color3.new(1, 1, 1)
+autoStateBtn.Font = Enum.Font.GothamBold
+autoStateBtn.TextSize = 11
+autoStateBtn.Parent = requestStateList
+Instance.new("UICorner", autoStateBtn).CornerRadius = UDim.new(0, 6)
+
+local function setAutoStateChange(enabled)
+	autoStateChangeEnabled = enabled
+	if not autoStateChangeEnabled then
+		shieldEmptyActive = false
+	end
+	autoStateBtn.Text = autoStateChangeEnabled and "🟢 Auto State Change ON" or "🔴 Auto State Change OFF"
+	autoStateBtn.BackgroundColor3 = autoStateChangeEnabled and Color3.fromRGB(0, 165, 70) or Color3.fromRGB(115, 35, 35)
+end
+
+trackConnection(autoStateBtn.MouseButton1Click:Connect(function()
+	setAutoStateChange(not autoStateChangeEnabled)
+end))
 
 local stateTrueBtn = Instance.new("TextButton")
 stateTrueBtn.LayoutOrder = 2
@@ -1549,12 +1564,8 @@ stateTrueBtn.TextSize = 11
 stateTrueBtn.Parent = requestStateList
 Instance.new("UICorner", stateTrueBtn).CornerRadius = UDim.new(0, 6)
 
-trackConnection(stateEmptyBtn.MouseButton1Click:Connect(function()
-	fireRequestStateChange({})
-end))
-
 trackConnection(stateTrueBtn.MouseButton1Click:Connect(function()
-	fireRequestStateChange({ true })
+	fireRequestStateChange({ true }, true)
 end))
 
 local configPage = pages.Configuration
@@ -1981,6 +1992,9 @@ trackConnection(LocalPlayer:GetPropertyChangedSignal("Team"):Connect(function()
 	end
 	refreshTeamVisualLocks()
 	table.clear(ratTrapDwellStart)
+	table.clear(ratLastPos)
+	table.clear(ratLastMoveTime)
+	shieldEmptyActive = false
 	if not isOnTeam("Traps") and autoActivateTrapEnabled then
 		setAutoActivateTrap(false)
 	end
@@ -2223,8 +2237,11 @@ destroyAllScriptFeatures = function()
 	setAntiAfk(false)
 	setInstaTeleport(false)
 	setAutoActivateTrap(false)
+	setAutoStateChange(false)
 	table.clear(baitClaimExpiry)
 	table.clear(ratTrapDwellStart)
+	table.clear(ratLastPos)
+	table.clear(ratLastMoveTime)
 
 	ratVisualsEnabled = false
 	ratHighlightEnabled = false
@@ -2265,6 +2282,9 @@ trackConnection(LocalPlayer.CharacterAdded:Connect(function()
 	table.clear(savedPartCollisions)
 	table.clear(baitClaimExpiry)
 	table.clear(ratTrapDwellStart)
+	table.clear(ratLastPos)
+	table.clear(ratLastMoveTime)
+	shieldEmptyActive = false
 	originLockActive = false
 	sessionOriginCFrame = nil
 	returningFromSteal = false
@@ -2364,34 +2384,54 @@ trackConnection(RunService.Heartbeat:Connect(function()
 
 	local now = os.clock()
 
-	if autoActivateTrapEnabled and isOnTeam("Traps") then
+	if isOnTeam("Traps") and (autoActivateTrapEnabled or autoStateChangeEnabled) then
 		local baitsFolder = getRuntimeFolder("Baits")
 		local charsFolder = getRuntimeFolder("Characters")
 		local ownBaitModel, ownBaitCF = findBaitForUserId(LocalPlayer.UserId, baitsFolder, true)
 		if ownBaitCF then
 			local activeIds = {}
+			local shieldRatInSnap = false
 			local readyRat
 			local readyChar
 
 			for _, plr in ipairs(Players:GetPlayers()) do
 				if plr ~= LocalPlayer and not isBlockedPlayer(plr) and plr.Team and plr.Team.Name == "Rats" then
 					local charModel = findRuntimeCharacterForPlayer(plr, charsFolder)
-					if isCharacterRagdolled(charModel, plr) then
-						ratTrapDwellStart[plr.UserId] = nil
-					else
-						local cf = getModelCFrame(charModel)
-						if cf and (cf.Position - ownBaitCF.Position).Magnitude <= config.autoTrapRadius then
+					local cf = getModelCFrame(charModel)
+					if cf then
+						local vel = getModelVelocity(charModel)
+						local predictedPos = cf.Position + (vel * config.ratPredictionLead)
+						local distNow = (cf.Position - ownBaitCF.Position).Magnitude
+						local distPred = (predictedPos - ownBaitCF.Position).Magnitude
+						local inSnap = math.min(distNow, distPred) <= config.autoTrapRadius
+
+						local prevPos = ratLastPos[plr.UserId]
+						if not prevPos or (cf.Position - prevPos).Magnitude > config.ratStillThreshold or vel.Magnitude > config.ratMoveSpeedThreshold then
+							ratLastPos[plr.UserId] = cf.Position
+							ratLastMoveTime[plr.UserId] = now
+						end
+
+						local isStill = (now - (ratLastMoveTime[plr.UserId] or now)) >= 0.08 and vel.Magnitude <= config.ratMoveSpeedThreshold
+
+						if inSnap and autoStateChangeEnabled and hasShieldAttribute(charModel, plr) then
+							shieldRatInSnap = true
+						end
+
+						if isCharacterRagdolled(charModel, plr) or not inSnap then
+							ratTrapDwellStart[plr.UserId] = nil
+						else
 							activeIds[plr.UserId] = true
+							local holdRequired = getPredictedHoldDuration(config.autoTrapHoldDuration, charModel, plr)
 							local startedAt = ratTrapDwellStart[plr.UserId]
 							if not startedAt then
 								ratTrapDwellStart[plr.UserId] = now
-							elseif (now - startedAt) >= config.autoTrapHoldDuration and not readyRat then
+							elseif isStill and (now - startedAt) >= holdRequired and not readyRat then
 								readyRat = plr
 								readyChar = charModel
 							end
-						else
-							ratTrapDwellStart[plr.UserId] = nil
 						end
+					else
+						ratTrapDwellStart[plr.UserId] = nil
 					end
 				end
 			end
@@ -2402,15 +2442,25 @@ trackConnection(RunService.Heartbeat:Connect(function()
 				end
 			end
 
-			if readyRat and (now - lastAutoTrapFire >= config.autoTrapCooldown) then
-				lastAutoTrapFire = now
-				ratTrapDwellStart[readyRat.UserId] = nil
-				fireOwnBaitSnap(ownBaitModel, ownBaitCF.Position, readyRat, readyChar)
+			if autoStateChangeEnabled and shieldRatInSnap then
+				if not shieldEmptyActive then
+					shieldEmptyActive = true
+					fireRequestStateChange({}, true)
+				end
+			else
+				shieldEmptyActive = false
+				if autoActivateTrapEnabled and readyRat and (now - lastAutoTrapFire >= config.autoTrapCooldown) then
+					lastAutoTrapFire = now
+					ratTrapDwellStart[readyRat.UserId] = nil
+					fireOwnBaitSnap(ownBaitModel, ownBaitCF.Position, readyRat, readyChar)
+				end
 			end
 		else
+			shieldEmptyActive = false
 			table.clear(ratTrapDwellStart)
 		end
 	else
+		shieldEmptyActive = false
 		table.clear(ratTrapDwellStart)
 	end
 
@@ -2494,9 +2544,6 @@ trackConnection(RunService.Heartbeat:Connect(function()
 		end
 		if activeStealPrompt and fireStealPrompt(activeStealPrompt) then
 			markBaitClaimed(activeStealBaitKey, config.baitClaimCooldown)
-		end
-		if snapPos then
-			fireStackedPromptsAround(snapPos, config.stackRadius, now)
 		end
 	end
 end))
