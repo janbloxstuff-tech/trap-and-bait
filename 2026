@@ -1,0 +1,2394 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = workspace.CurrentCamera
+
+local BLOCKED_USERNAMES = {
+	gameingwithkev2132 = true,
+}
+
+local config = {
+	stealYOffset = 1.5,
+	stealBurstDuration = 1.5,
+	stealFireInterval = 0.03,
+	stealCooldown = 0.35,
+	maxStealRange = 5000,
+	stackRadius = 28,
+	baitClaimCooldown = 0.55,
+	trapFarmOffset = Vector3.new(0, 10000, 0),
+	autoTrapRadius = 2,
+	autoTrapCooldown = 0.25,
+	speedBoostAmount = 50,
+	flySpeed = 85,
+	baitListInterval = 0.75,
+	distanceStepStuds = 1,
+}
+
+local savedReturnPosition
+local cachedRuntime
+local cachedBaitsFolder
+local cachedCharsFolder
+local usernameCache = {}
+local baitClaimExpiry = {}
+
+local scriptDestroyed = false
+local connections = {}
+
+local ratVisualsEnabled = false
+local ratHighlightEnabled = true
+local ratLabelEnabled = true
+local ratVisualEntries = {}
+
+local trapVisualsEnabled = false
+local trapHighlightEnabled = true
+local trapLabelEnabled = true
+local trapVisualEntries = {}
+
+local noclipEnabled = false
+local savedPartCollisions = {}
+local flyEnabled = false
+local flyBodyVelocity
+local flyBodyGyro
+
+local antiAfkEnabled = false
+local antiAfkConnection
+local instaTeleportEnabled = true
+local autoActivateTrapEnabled = false
+local lastAutoTrapFire = 0
+
+local function trackConnection(conn)
+	if conn then
+		table.insert(connections, conn)
+	end
+	return conn
+end
+
+local function isBlockedPlayer(plr)
+	if not plr then
+		return false
+	end
+	local n = string.lower(plr.Name or "")
+	local d = string.lower(plr.DisplayName or "")
+	return BLOCKED_USERNAMES[n] == true or BLOCKED_USERNAMES[d] == true
+end
+
+local function resolveUsername(userId)
+	local numId = tonumber(userId)
+	if not numId then
+		return "Unknown"
+	end
+
+	if usernameCache[numId] then
+		return usernameCache[numId]
+	end
+
+	local plr = Players:GetPlayerByUserId(numId)
+	if plr then
+		usernameCache[numId] = plr.Name
+		return plr.Name
+	end
+
+	local ok, name = pcall(function()
+		return Players:GetNameFromUserIdAsync(numId)
+	end)
+	if ok and type(name) == "string" and name ~= "" then
+		usernameCache[numId] = name
+		return name
+	end
+
+	return tostring(numId)
+end
+
+local function isBlockedUserId(userId)
+	local numId = tonumber(userId)
+	if not numId then
+		return false
+	end
+
+	local plr = Players:GetPlayerByUserId(numId)
+	if plr and isBlockedPlayer(plr) then
+		return true
+	end
+
+	local resolvedName = resolveUsername(numId)
+	if type(resolvedName) == "string" and BLOCKED_USERNAMES[string.lower(resolvedName)] == true then
+		return true
+	end
+
+	return false
+end
+
+local function getCharacter()
+	return LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+end
+
+local function getHRP()
+	return getCharacter():WaitForChild("HumanoidRootPart", 5)
+end
+
+local function getTeamName()
+	return LocalPlayer.Team and LocalPlayer.Team.Name or ""
+end
+
+local function isOnTeam(teamName)
+	return getTeamName() == teamName
+end
+
+local function getRuntimeFolder(folderName)
+	if cachedRuntime and cachedRuntime.Parent == nil then
+		cachedRuntime = nil
+		cachedBaitsFolder = nil
+		cachedCharsFolder = nil
+	end
+
+	if not cachedRuntime then
+		local world = workspace:FindFirstChild("World")
+		cachedRuntime = world and world:FindFirstChild("Runtime")
+	end
+
+	if not cachedRuntime then
+		return nil
+	end
+
+	if folderName == "Baits" then
+		if cachedBaitsFolder and cachedBaitsFolder.Parent == cachedRuntime then
+			return cachedBaitsFolder
+		end
+		local folder = cachedRuntime:FindFirstChild("Baits")
+		if folder and folder:IsA("Folder") then
+			cachedBaitsFolder = folder
+			return folder
+		end
+		return nil
+	end
+
+	if folderName == "Characters" then
+		if cachedCharsFolder and cachedCharsFolder.Parent == cachedRuntime then
+			return cachedCharsFolder
+		end
+		local folder = cachedRuntime:FindFirstChild("Characters")
+		if folder and folder:IsA("Folder") then
+			cachedCharsFolder = folder
+			return folder
+		end
+		return nil
+	end
+
+	local folder = cachedRuntime:FindFirstChild(folderName)
+	return (folder and folder:IsA("Folder")) and folder or nil
+end
+
+local function getModelCFrame(item)
+	if not item then
+		return nil
+	end
+	if item:IsA("BasePart") then
+		return item.CFrame
+	end
+	if item:IsA("Model") then
+		if item.PrimaryPart then
+			return item.PrimaryPart.CFrame
+		end
+		local part = item:FindFirstChildWhichIsA("BasePart", true)
+		if part then
+			return part.CFrame
+		end
+		local ok, pivot = pcall(function()
+			return item:GetPivot()
+		end)
+		if ok then
+			return pivot
+		end
+	end
+	return nil
+end
+
+local function getAdorneePart(item)
+	if not item then
+		return nil
+	end
+	if item:IsA("BasePart") then
+		return item
+	end
+	if item:IsA("Model") then
+		return item.PrimaryPart or item:FindFirstChild("HumanoidRootPart") or item:FindFirstChildWhichIsA("BasePart", true)
+	end
+	return nil
+end
+
+local function makeBaitKey(userId, baitModel)
+	local uidStr = tostring(tonumber(userId) or 0)
+	if baitModel and baitModel.Parent then
+		return uidStr .. ":" .. baitModel:GetDebugId()
+	end
+	return uidStr
+end
+
+local function isBaitClaimCoolingDown(key, now)
+	local exp = baitClaimExpiry[key]
+	if not exp then
+		return false
+	end
+	if now >= exp then
+		baitClaimExpiry[key] = nil
+		return false
+	end
+	return true
+end
+
+local function markBaitClaimed(key, duration)
+	if not key then
+		return
+	end
+	baitClaimExpiry[key] = os.clock() + (duration or config.baitClaimCooldown)
+end
+
+local function findBaitForUserId(targetUserId, baitsFolder, allowSelf)
+	if not allowSelf and isBlockedUserId(targetUserId) then
+		return nil, nil
+	end
+
+	baitsFolder = baitsFolder or getRuntimeFolder("Baits")
+	if not baitsFolder then
+		return nil, nil
+	end
+
+	for _, item in ipairs(baitsFolder:GetDescendants()) do
+		if (item:IsA("Model") or item:IsA("BasePart")) and tonumber(item:GetAttribute("UserId")) == tonumber(targetUserId) then
+			local cf = getModelCFrame(item)
+			if cf then
+				return item, cf
+			end
+		end
+	end
+
+	return nil, nil
+end
+
+local function findRuntimeCharacterForPlayer(plr, charsFolder)
+	charsFolder = charsFolder or getRuntimeFolder("Characters")
+	if charsFolder then
+		for _, child in ipairs(charsFolder:GetChildren()) do
+			if child:IsA("Model") then
+				local uid = child:GetAttribute("UserId")
+				if (uid and tonumber(uid) == plr.UserId) or child.Name == plr.Name then
+					return child
+				end
+			end
+		end
+	end
+	return plr.Character
+end
+
+local function findPromptInRoot(root, originPos, maxDist)
+	if not root then
+		return nil
+	end
+
+	local bestDist = maxDist
+	local bestPrompt
+
+	for _, desc in ipairs(root:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") and desc.Name ~= "GiftPrompt" then
+			local part = desc.Parent
+			if part and part:IsA("Attachment") then
+				part = part.Parent
+			end
+			local dist = 0
+			if part and part:IsA("BasePart") then
+				dist = (part.Position - originPos).Magnitude
+			end
+			local effectiveMax = math.max(maxDist, (desc.MaxActivationDistance or 0) + 12)
+			if dist <= effectiveMax and dist < bestDist then
+				bestPrompt = desc
+				bestDist = dist
+			end
+		end
+	end
+
+	return bestPrompt
+end
+
+local function resolveStealPrompt(baitModel, baitsFolder, runtimeChar, originPos)
+	local prompt = findPromptInRoot(baitModel, originPos, 45)
+	if prompt then
+		return prompt
+	end
+
+	if baitModel and baitModel.Parent and baitModel.Parent ~= baitsFolder then
+		prompt = findPromptInRoot(baitModel.Parent, originPos, 45)
+		if prompt then
+			return prompt
+		end
+	end
+
+	prompt = findPromptInRoot(runtimeChar, originPos, 35)
+	if prompt then
+		return prompt
+	end
+
+	return findPromptInRoot(baitsFolder, originPos, 55)
+end
+
+local function fireStealPrompt(prompt)
+	if not prompt or not prompt.Parent or prompt.Name == "GiftPrompt" then
+		return false
+	end
+
+	pcall(function()
+		prompt.Enabled = true
+		if prompt.HoldDuration > 0 then
+			prompt.HoldDuration = 0
+		end
+	end)
+
+	if fireproximityprompt then
+		local ok = pcall(fireproximityprompt, prompt)
+		if ok then
+			return true
+		end
+	end
+
+	local okHold = pcall(function()
+		prompt:InputHoldBegin()
+		prompt:InputHoldEnd()
+	end)
+	return okHold
+end
+
+local function fireOwnBaitSnap(ownBaitModel, ownBaitPos)
+	local prompt = findPromptInRoot(ownBaitModel, ownBaitPos, 45)
+	if not prompt then
+		local baitsFolder = getRuntimeFolder("Baits")
+		prompt = findPromptInRoot(baitsFolder, ownBaitPos, 35)
+	end
+	if prompt then
+		fireStealPrompt(prompt)
+	end
+
+	local bridgeFolder = ReplicatedStorage:FindFirstChild("ffrostflame_bridgenet2@1.0.0")
+	local dataRemote = bridgeFolder and bridgeFolder:FindFirstChild("dataRemoteEvent")
+	if dataRemote and dataRemote:IsA("RemoteEvent") and fireserver then
+		pcall(function()
+			fireserver(dataRemote, "Snap", LocalPlayer.UserId)
+		end)
+	end
+end
+
+local function isPromptOwnedByBlockedUser(prompt)
+	local cur = prompt and prompt.Parent
+	while cur and cur ~= workspace do
+		local uid = cur:GetAttribute("UserId")
+		if uid ~= nil and isBlockedUserId(uid) then
+			return true
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
+local function fireStackedPromptsAround(originPos, radius, now)
+	local baitsFolder = getRuntimeFolder("Baits")
+	if not baitsFolder then
+		return 0
+	end
+
+	local fired = 0
+	for _, desc in ipairs(baitsFolder:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") and desc.Name ~= "GiftPrompt" and not isPromptOwnedByBlockedUser(desc) then
+			local parentObj = desc.Parent
+			if parentObj and parentObj:IsA("Attachment") then
+				parentObj = parentObj.Parent
+			end
+			local pos = originPos
+			local key
+			if parentObj and parentObj:IsA("BasePart") then
+				pos = parentObj.Position
+				key = "prompt:" .. parentObj:GetDebugId()
+			elseif parentObj and parentObj:IsA("Model") then
+				local cf = getModelCFrame(parentObj)
+				if cf then
+					pos = cf.Position
+				end
+				key = "prompt:" .. parentObj:GetDebugId()
+			end
+			if (pos - originPos).Magnitude <= radius and not isBaitClaimCoolingDown(key, now) then
+				if fireStealPrompt(desc) then
+					markBaitClaimed(key, config.baitClaimCooldown)
+					fired += 1
+				end
+				if fired >= 16 then
+					break
+				end
+			end
+		end
+	end
+	return fired
+end
+
+local function getGiftPrompt(charModel)
+	if not charModel then
+		return nil
+	end
+
+	local hrp = charModel:FindFirstChild("HumanoidRootPart")
+	if hrp then
+		local direct = hrp:FindFirstChild("GiftPrompt")
+		if direct and direct:IsA("ProximityPrompt") then
+			return direct
+		end
+	end
+
+	for _, desc in ipairs(charModel:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") and desc.Name == "GiftPrompt" then
+			return desc
+		end
+	end
+
+	return nil
+end
+
+local function playerHasBait(plr, runtimeChar)
+	if isBlockedPlayer(plr) then
+		return false
+	end
+	local char = runtimeChar or plr.Character
+	if not char then
+		return false
+	end
+	local attr = char:GetAttribute("HasBait")
+	if attr == nil and plr.Character and plr.Character ~= char then
+		attr = plr.Character:GetAttribute("HasBait")
+	end
+	return attr == true
+end
+
+local function collectBaitTargets(hrpPos, ignoreCooldowns)
+	local baitsFolder = getRuntimeFolder("Baits")
+	local charsFolder = getRuntimeFolder("Characters")
+	local list = {}
+	local now = os.clock()
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and not isBlockedPlayer(plr) and plr.Team and plr.Team.Name == "Traps" then
+			local runtimeChar = findRuntimeCharacterForPlayer(plr, charsFolder)
+			if playerHasBait(plr, runtimeChar) then
+				local baitModel, baitCFrame = findBaitForUserId(plr.UserId, baitsFolder, false)
+				local dist = baitCFrame and (baitCFrame.Position - hrpPos).Magnitude or math.huge
+				local baitKey = makeBaitKey(plr.UserId, baitModel)
+				if dist <= config.maxStealRange and (ignoreCooldowns or not isBaitClaimCoolingDown(baitKey, now)) then
+					usernameCache[plr.UserId] = plr.Name
+					table.insert(list, {
+						player = plr,
+						username = plr.Name,
+						runtimeChar = runtimeChar,
+						baitModel = baitModel,
+						baitCFrame = baitCFrame,
+						baitKey = baitKey,
+						dist = dist,
+						modelName = baitModel and baitModel.Name or (runtimeChar and runtimeChar.Name or plr.Name),
+					})
+				end
+			end
+		end
+	end
+
+	table.sort(list, function(a, b)
+		return a.dist < b.dist
+	end)
+
+	return list
+end
+
+local parentGui = LocalPlayer:WaitForChild("PlayerGui")
+local existing = parentGui:FindFirstChild("TrapAndBaitGUI")
+if existing then
+	existing:Destroy()
+end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "TrapAndBaitGUI"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = parentGui
+
+local openCloseBtn = Instance.new("TextButton")
+openCloseBtn.Name = "OpenCloseGUIButton"
+openCloseBtn.Size = UDim2.new(0, 112, 0, 30)
+openCloseBtn.Position = UDim2.new(0.5, -56, 0, 8)
+openCloseBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 45)
+openCloseBtn.Text = "Close GUI"
+openCloseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+openCloseBtn.Font = Enum.Font.GothamBold
+openCloseBtn.TextSize = 12
+openCloseBtn.Active = true
+openCloseBtn.Draggable = false
+openCloseBtn.AutoButtonColor = false
+openCloseBtn.ZIndex = 20
+openCloseBtn.Parent = screenGui
+Instance.new("UICorner", openCloseBtn).CornerRadius = UDim.new(0, 8)
+
+local FRAME_WIDTH = 268
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.new(0, FRAME_WIDTH, 0, 340)
+frame.Position = UDim2.new(0.5, -math.floor(FRAME_WIDTH / 2), 0.5, -170)
+frame.BackgroundColor3 = Color3.fromRGB(28, 28, 32)
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.Draggable = true
+frame.Parent = screenGui
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 12)
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Size = UDim2.new(1, -40, 0, 28)
+titleLabel.Position = UDim2.new(0, 10, 0, 0)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Text = "Trap and Bait"
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.TextSize = 14
+titleLabel.Parent = frame
+
+local lastNotifyTime = 0
+local function notify(msg)
+	if scriptDestroyed then
+		return
+	end
+	local now = os.clock()
+	if now - lastNotifyTime < 1.2 then
+		return
+	end
+	lastNotifyTime = now
+
+	local banner = Instance.new("TextLabel")
+	banner.Size = UDim2.new(0.56, 0, 0.065, 0)
+	banner.Position = UDim2.new(0.22, 0, 0.075, 0)
+	banner.BackgroundColor3 = Color3.fromRGB(170, 0, 0)
+	banner.Text = msg
+	banner.TextColor3 = Color3.new(1, 1, 1)
+	banner.Font = Enum.Font.GothamBold
+	banner.TextScaled = true
+	banner.BackgroundTransparency = 0.15
+	banner.ZIndex = 30
+	banner.Parent = screenGui
+	Instance.new("UICorner", banner).CornerRadius = UDim.new(0, 10)
+
+	task.delay(3, function()
+		if banner and banner.Parent then
+			banner:Destroy()
+		end
+	end)
+end
+
+local tabBar = Instance.new("Frame")
+tabBar.Name = "TabBar"
+tabBar.Size = UDim2.new(1, -12, 0, 28)
+tabBar.Position = UDim2.new(0, 6, 0, 30)
+tabBar.BackgroundTransparency = 1
+tabBar.Parent = frame
+
+local tabLayout = Instance.new("UIListLayout")
+tabLayout.FillDirection = Enum.FillDirection.Horizontal
+tabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Left
+tabLayout.SortOrder = Enum.SortOrder.LayoutOrder
+tabLayout.Padding = UDim.new(0, 4)
+tabLayout.Parent = tabBar
+
+local tabSpecs = {
+	{ name = "Main", label = "Main" },
+	{ name = "Farming", label = "Farming" },
+	{ name = "Configuration", label = "Config" },
+	{ name = "Visual", label = "Visual" },
+}
+
+local tabButtons = {}
+local pages = {}
+local sectionResizeCallbacks = {}
+local currentTabName = "Main"
+local baitScrollOpen = true
+local minimized = false
+local frameVisible = true
+local destroyAllScriptFeatures
+local refreshTeamVisualLocks
+
+local function clampFrameHeight(desired)
+	local viewY = Camera and Camera.ViewportSize.Y or 720
+	local maxH = math.max(180, math.floor(viewY - 96))
+	return math.clamp(desired, 120, maxH)
+end
+
+local function resizeFrameToActiveTab()
+	if minimized then
+		frame.Size = UDim2.new(0, FRAME_WIDTH, 0, 28)
+		return
+	end
+
+	local page = pages[currentTabName]
+	local contentH = 140
+	if page then
+		local layout = page:FindFirstChildOfClass("UIListLayout")
+		if layout then
+			contentH = layout.AbsoluteContentSize.Y
+		end
+	end
+
+	local targetHeight = clampFrameHeight(70 + contentH + 14)
+	frame.Size = UDim2.new(0, FRAME_WIDTH, 0, targetHeight)
+end
+
+local function createPage(name)
+	local page = Instance.new("ScrollingFrame")
+	page.Name = name .. "Page"
+	page.Size = UDim2.new(1, -12, 1, -70)
+	page.Position = UDim2.new(0, 6, 0, 64)
+	page.BackgroundTransparency = 1
+	page.BorderSizePixel = 0
+	page.ScrollBarThickness = 4
+	page.CanvasSize = UDim2.new(0, 0, 0, 0)
+	page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	page.Visible = false
+	page.Parent = frame
+
+	local layout = Instance.new("UIListLayout")
+	layout.Padding = UDim.new(0, 6)
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Parent = page
+
+	trackConnection(layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+		if currentTabName == name and not minimized then
+			resizeFrameToActiveTab()
+		end
+	end))
+
+	pages[name] = page
+	return page
+end
+
+local tabWidth = math.floor((FRAME_WIDTH - 12 - 12) / #tabSpecs)
+for idx, spec in ipairs(tabSpecs) do
+	createPage(spec.name)
+
+	local btn = Instance.new("TextButton")
+	btn.Name = spec.name .. "Tab"
+	btn.LayoutOrder = idx
+	btn.Size = UDim2.new(0, tabWidth, 1, 0)
+	btn.BackgroundColor3 = Color3.fromRGB(48, 48, 56)
+	btn.Text = spec.label
+	btn.TextColor3 = Color3.fromRGB(220, 220, 220)
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 11
+	btn.Parent = tabBar
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+	tabButtons[spec.name] = btn
+end
+
+local function switchTab(name)
+	currentTabName = name
+	for tabName, page in pairs(pages) do
+		local active = (tabName == name)
+		page.Visible = active
+		tabButtons[tabName].BackgroundColor3 = active and Color3.fromRGB(0, 120, 215) or Color3.fromRGB(48, 48, 56)
+		tabButtons[tabName].TextColor3 = active and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(210, 210, 210)
+	end
+	if name == "Visual" and refreshTeamVisualLocks then
+		refreshTeamVisualLocks()
+	end
+	resizeFrameToActiveTab()
+end
+
+for _, spec in ipairs(tabSpecs) do
+	trackConnection(tabButtons[spec.name].MouseButton1Click:Connect(function()
+		switchTab(spec.name)
+	end))
+end
+
+local stealMode = nil
+local stealDeadline = 0
+local lastStealFire = 0
+local lastStealTriggerTime = 0
+local activeStealTarget
+local activeStealBaitModel
+local activeStealBaitKey
+local activeStealCFrame
+local activeStealPrompt
+local activeTargetAcquiredAt = 0
+local sessionOriginCFrame
+local originLockActive = false
+local returningFromSteal = false
+local stackQueue = {}
+local stackQueueIndex = 1
+local lastStackRefresh = 0
+
+local autoToggleBtn
+local burstBtn
+
+local function refreshStealButtons()
+	if not autoToggleBtn or not burstBtn then
+		return
+	end
+
+	if stealMode == "toggle" then
+		autoToggleBtn.Text = "🟢 Auto Insta Steal: ON"
+		autoToggleBtn.BackgroundColor3 = Color3.fromRGB(0, 165, 70)
+		burstBtn.Text = "⚡ 1 Burst (Locked)"
+		burstBtn.BackgroundColor3 = Color3.fromRGB(65, 65, 72)
+	elseif stealMode == "burst" then
+		autoToggleBtn.Text = "🔒 Auto Insta Steal (Locked)"
+		autoToggleBtn.BackgroundColor3 = Color3.fromRGB(65, 65, 72)
+		burstBtn.Text = "⚡ Bursting (1.5s)..."
+		burstBtn.BackgroundColor3 = Color3.fromRGB(210, 140, 0)
+	else
+		autoToggleBtn.Text = "🔴 Auto Insta Steal: OFF"
+		autoToggleBtn.BackgroundColor3 = Color3.fromRGB(115, 35, 35)
+		burstBtn.Text = "⚡ Insta Steal (1 Burst)"
+		burstBtn.BackgroundColor3 = Color3.fromRGB(45, 125, 60)
+	end
+end
+
+local function returnToOriginSafely(originCF)
+	if not originCF or returningFromSteal or scriptDestroyed or not instaTeleportEnabled then
+		originLockActive = false
+		sessionOriginCFrame = nil
+		returningFromSteal = false
+		return
+	end
+	returningFromSteal = true
+	task.spawn(function()
+		local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+		local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+		if hrp then
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			hrp.AssemblyAngularVelocity = Vector3.zero
+			hrp.CFrame = originCF + Vector3.new(0, 1.5, 0)
+		end
+		if hum then
+			hum.PlatformStand = false
+		end
+		task.wait(0.08)
+		if scriptDestroyed then
+			returningFromSteal = false
+			return
+		end
+		hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+		if hrp then
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			hrp.AssemblyAngularVelocity = Vector3.zero
+			hrp.CFrame = originCF
+		end
+		originLockActive = false
+		sessionOriginCFrame = nil
+		returningFromSteal = false
+	end)
+end
+
+local function stopSteal(shouldReturn)
+	local prevMode = stealMode
+	local originToReturn = sessionOriginCFrame
+
+	stealMode = nil
+	stealDeadline = 0
+	activeStealTarget = nil
+	activeStealBaitModel = nil
+	activeStealBaitKey = nil
+	activeStealCFrame = nil
+	activeStealPrompt = nil
+	activeTargetAcquiredAt = 0
+	table.clear(stackQueue)
+	stackQueueIndex = 1
+	refreshStealButtons()
+
+	if shouldReturn and instaTeleportEnabled and not scriptDestroyed and originToReturn and (prevMode == "burst" or prevMode == "toggle") then
+		returnToOriginSafely(originToReturn)
+	else
+		originLockActive = false
+		sessionOriginCFrame = nil
+		returningFromSteal = false
+	end
+end
+
+local function rebuildStackQueue(originPos, ignoreCooldowns)
+	table.clear(stackQueue)
+	stackQueueIndex = 1
+	local targets = collectBaitTargets(originPos, ignoreCooldowns)
+	for _, entry in ipairs(targets) do
+		table.insert(stackQueue, entry)
+	end
+	lastStackRefresh = os.clock()
+end
+
+local function advanceToNextBaitTarget(originPos)
+	activeStealTarget = nil
+	activeStealBaitModel = nil
+	activeStealBaitKey = nil
+	activeStealCFrame = nil
+	activeStealPrompt = nil
+	activeTargetAcquiredAt = 0
+
+	if stackQueueIndex > #stackQueue then
+		rebuildStackQueue(originPos, false)
+	end
+	if #stackQueue == 0 and stealMode == "toggle" then
+		rebuildStackQueue(originPos, true)
+	end
+end
+
+local function acquireStealTarget(specificEntry, saveReturn)
+	if scriptDestroyed then
+		return false
+	end
+	if not isOnTeam("Rats") then
+		notify("JOIN RATS TEAM")
+		return false
+	end
+
+	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		return false
+	end
+
+	local chosen = specificEntry
+	if not chosen then
+		if #stackQueue == 0 or stackQueueIndex > #stackQueue then
+			rebuildStackQueue(hrp.Position, false)
+		end
+		while stackQueueIndex <= #stackQueue do
+			local candidate = stackQueue[stackQueueIndex]
+			stackQueueIndex += 1
+			if candidate and candidate.player and not isBlockedPlayer(candidate.player) then
+				local cChar = candidate.runtimeChar or findRuntimeCharacterForPlayer(candidate.player, getRuntimeFolder("Characters"))
+				if playerHasBait(candidate.player, cChar) then
+					chosen = candidate
+					break
+				end
+			end
+		end
+	end
+
+	if not chosen or not chosen.player or isBlockedPlayer(chosen.player) then
+		return false
+	end
+
+	local charsFolder = getRuntimeFolder("Characters")
+	local baitsFolder = getRuntimeFolder("Baits")
+	local runtimeChar = chosen.runtimeChar or findRuntimeCharacterForPlayer(chosen.player, charsFolder)
+
+	if not playerHasBait(chosen.player, runtimeChar) then
+		return false
+	end
+
+	local baitModel, baitCFrame = chosen.baitModel, chosen.baitCFrame
+	if not baitModel or not baitCFrame then
+		baitModel, baitCFrame = findBaitForUserId(chosen.player.UserId, baitsFolder, false)
+	end
+	if not baitCFrame then
+		return false
+	end
+
+	if (baitCFrame.Position - hrp.Position).Magnitude > config.maxStealRange then
+		notify("OUT OF 5000 STUD RANGE")
+		return false
+	end
+
+	local giftPrompt = getGiftPrompt(runtimeChar)
+	if giftPrompt then
+		giftPrompt.Enabled = false
+	end
+
+	if saveReturn and instaTeleportEnabled and not originLockActive and not sessionOriginCFrame then
+		sessionOriginCFrame = hrp.CFrame
+		originLockActive = true
+	end
+
+	activeStealTarget = chosen.player
+	activeStealBaitModel = baitModel
+	activeStealBaitKey = chosen.baitKey or makeBaitKey(chosen.player.UserId, baitModel)
+	activeStealCFrame = baitCFrame
+	activeStealPrompt = resolveStealPrompt(baitModel, baitsFolder, runtimeChar, baitCFrame.Position)
+	activeTargetAcquiredAt = os.clock()
+	lastStealFire = 0
+
+	local snapPos = baitCFrame.Position + Vector3.new(0, config.stealYOffset, 0)
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+	hrp.CFrame = CFrame.new(snapPos)
+
+	if activeStealPrompt and fireStealPrompt(activeStealPrompt) then
+		markBaitClaimed(activeStealBaitKey, config.baitClaimCooldown)
+	end
+	if not specificEntry then
+		fireStackedPromptsAround(snapPos, config.stackRadius, os.clock())
+	end
+	lastStealFire = os.clock()
+
+	return true
+end
+
+local function teleportToBaitEntry(entry)
+	if scriptDestroyed or not entry or not entry.player or isBlockedPlayer(entry.player) then
+		return
+	end
+	if not isOnTeam("Rats") then
+		notify("JOIN RATS TEAM")
+		return
+	end
+
+	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		return
+	end
+
+	local charsFolder = getRuntimeFolder("Characters")
+	local baitsFolder = getRuntimeFolder("Baits")
+	local runtimeChar = entry.runtimeChar or findRuntimeCharacterForPlayer(entry.player, charsFolder)
+
+	if not playerHasBait(entry.player, runtimeChar) then
+		notify("TARGET HAS NO BAIT")
+		return
+	end
+
+	local baitModel, baitCFrame = entry.baitModel, entry.baitCFrame
+	if not baitModel or not baitCFrame then
+		baitModel, baitCFrame = findBaitForUserId(entry.player.UserId, baitsFolder, false)
+	end
+	if not baitCFrame then
+		notify("NO ELIGIBLE BAIT TARGET")
+		return
+	end
+
+	if (baitCFrame.Position - hrp.Position).Magnitude > config.maxStealRange then
+		notify("OUT OF 5000 STUD RANGE")
+		return
+	end
+
+	local giftPrompt = getGiftPrompt(runtimeChar)
+	if giftPrompt then
+		giftPrompt.Enabled = false
+	end
+
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+	hrp.CFrame = baitCFrame + Vector3.new(0, config.stealYOffset, 0)
+end
+
+local function startStealMode(mode, specificEntry)
+	if scriptDestroyed then
+		return
+	end
+	if stealMode ~= nil or returningFromSteal then
+		notify("STEAL ALREADY ACTIVE")
+		return
+	end
+
+	local now = os.clock()
+	if now - lastStealTriggerTime < config.stealCooldown then
+		notify("STEAL COOLDOWN")
+		return
+	end
+
+	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	if hrp and instaTeleportEnabled and not originLockActive and not sessionOriginCFrame then
+		sessionOriginCFrame = hrp.CFrame
+		originLockActive = true
+	end
+
+	if not specificEntry then
+		rebuildStackQueue(hrp and hrp.Position or Vector3.zero, false)
+	end
+
+	if not acquireStealTarget(specificEntry, true) then
+		notify("NO ELIGIBLE BAIT TARGET")
+		if mode == "burst" then
+			originLockActive = false
+			sessionOriginCFrame = nil
+		end
+		return
+	end
+
+	lastStealTriggerTime = now
+	stealMode = mode
+	stealDeadline = (mode == "burst") and (now + config.stealBurstDuration) or math.huge
+	refreshStealButtons()
+end
+
+local mainPage = pages.Main
+
+autoToggleBtn = Instance.new("TextButton")
+autoToggleBtn.LayoutOrder = 1
+autoToggleBtn.Size = UDim2.new(1, 0, 0, 36)
+autoToggleBtn.TextColor3 = Color3.new(1, 1, 1)
+autoToggleBtn.Font = Enum.Font.GothamBold
+autoToggleBtn.TextSize = 12
+autoToggleBtn.Parent = mainPage
+Instance.new("UICorner", autoToggleBtn).CornerRadius = UDim.new(0, 8)
+
+burstBtn = Instance.new("TextButton")
+burstBtn.LayoutOrder = 2
+burstBtn.Size = UDim2.new(1, 0, 0, 36)
+burstBtn.TextColor3 = Color3.new(1, 1, 1)
+burstBtn.Font = Enum.Font.GothamBold
+burstBtn.TextSize = 12
+burstBtn.Parent = mainPage
+Instance.new("UICorner", burstBtn).CornerRadius = UDim.new(0, 8)
+
+refreshStealButtons()
+
+trackConnection(autoToggleBtn.MouseButton1Click:Connect(function()
+	if stealMode == "toggle" then
+		stopSteal(true)
+	elseif stealMode == "burst" then
+		notify("WAIT FOR 1 BURST TO FINISH")
+	else
+		startStealMode("toggle")
+	end
+end))
+
+trackConnection(burstBtn.MouseButton1Click:Connect(function()
+	if stealMode == "toggle" then
+		notify("TURN OFF AUTO INSTA STEAL FIRST")
+		return
+	end
+	if stealMode == "burst" then
+		return
+	end
+	startStealMode("burst")
+end))
+
+local baitToggleBtn = Instance.new("TextButton")
+baitToggleBtn.LayoutOrder = 3
+baitToggleBtn.Size = UDim2.new(1, 0, 0, 26)
+baitToggleBtn.BackgroundColor3 = Color3.fromRGB(52, 52, 62)
+baitToggleBtn.Text = " ▼ Bait List (0)"
+baitToggleBtn.TextXAlignment = Enum.TextXAlignment.Left
+baitToggleBtn.TextColor3 = Color3.fromRGB(255, 225, 120)
+baitToggleBtn.Font = Enum.Font.GothamBold
+baitToggleBtn.TextSize = 11
+baitToggleBtn.Parent = mainPage
+Instance.new("UICorner", baitToggleBtn).CornerRadius = UDim.new(0, 6)
+
+local baitListFrame = Instance.new("ScrollingFrame")
+baitListFrame.LayoutOrder = 4
+baitListFrame.Size = UDim2.new(1, 0, 0, 126)
+baitListFrame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+baitListFrame.BorderSizePixel = 0
+baitListFrame.ScrollBarThickness = 4
+baitListFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+baitListFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+baitListFrame.Visible = baitScrollOpen
+baitListFrame.Parent = mainPage
+Instance.new("UICorner", baitListFrame).CornerRadius = UDim.new(0, 8)
+
+local baitListLayout = Instance.new("UIListLayout")
+baitListLayout.Padding = UDim.new(0, 4)
+baitListLayout.Parent = baitListFrame
+
+local baitListPad = Instance.new("UIPadding")
+baitListPad.PaddingTop = UDim.new(0, 4)
+baitListPad.PaddingBottom = UDim.new(0, 4)
+baitListPad.PaddingLeft = UDim.new(0, 4)
+baitListPad.PaddingRight = UDim.new(0, 4)
+baitListPad.Parent = baitListFrame
+
+local destroyBtn = Instance.new("TextButton")
+destroyBtn.Name = "DestroyScriptButton"
+destroyBtn.LayoutOrder = 5
+destroyBtn.Size = UDim2.new(1, 0, 0, 34)
+destroyBtn.BackgroundColor3 = Color3.fromRGB(165, 25, 35)
+destroyBtn.Text = "Destroy Script"
+destroyBtn.TextColor3 = Color3.new(1, 1, 1)
+destroyBtn.Font = Enum.Font.GothamBold
+destroyBtn.TextSize = 12
+destroyBtn.Parent = mainPage
+Instance.new("UICorner", destroyBtn).CornerRadius = UDim.new(0, 8)
+
+local confirmDestroyArmed = false
+local confirmDestroyToken = 0
+
+local function resetDestroyButton()
+	confirmDestroyArmed = false
+	if destroyBtn and destroyBtn.Parent then
+		destroyBtn.Text = "Destroy Script"
+		destroyBtn.BackgroundColor3 = Color3.fromRGB(165, 25, 35)
+	end
+end
+
+trackConnection(destroyBtn.MouseButton1Click:Connect(function()
+	if scriptDestroyed then
+		return
+	end
+	if not confirmDestroyArmed then
+		confirmDestroyArmed = true
+		confirmDestroyToken += 1
+		local myToken = confirmDestroyToken
+		destroyBtn.Text = "Are you sure?"
+		destroyBtn.BackgroundColor3 = Color3.fromRGB(215, 110, 0)
+
+		task.delay(3, function()
+			if not scriptDestroyed and confirmDestroyArmed and confirmDestroyToken == myToken then
+				resetDestroyButton()
+			end
+		end)
+		return
+	end
+
+	confirmDestroyToken += 1
+	if destroyAllScriptFeatures then
+		destroyAllScriptFeatures()
+	end
+end))
+
+local latestBaitCount = 0
+local lastBaitListSignature = ""
+local lastBaitListDistances = {}
+
+local function updateBaitHeaderText()
+	local arrow = baitScrollOpen and "▼" or "▶"
+	baitToggleBtn.Text = string.format(" %s Bait List (%d)", arrow, latestBaitCount)
+end
+
+trackConnection(baitToggleBtn.MouseButton1Click:Connect(function()
+	baitScrollOpen = not baitScrollOpen
+	baitListFrame.Visible = baitScrollOpen
+	updateBaitHeaderText()
+	resizeFrameToActiveTab()
+end))
+
+local function refreshBaitList(force)
+	if scriptDestroyed then
+		return
+	end
+	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	local origin = hrp and hrp.Position or Vector3.zero
+	local targets = collectBaitTargets(origin, true)
+	latestBaitCount = #targets
+
+	local sigParts = {}
+	local distMoved = false
+	local currentDistances = {}
+
+	for _, entry in ipairs(targets) do
+		local uid = entry.player.UserId
+		local roundedDist = math.floor(entry.dist + 0.5)
+		currentDistances[uid] = roundedDist
+		table.insert(sigParts, tostring(uid) .. ":" .. tostring(entry.modelName))
+
+		local prevDist = lastBaitListDistances[uid]
+		if prevDist == nil or math.abs(roundedDist - prevDist) >= config.distanceStepStuds then
+			distMoved = true
+		end
+	end
+
+	local signature = table.concat(sigParts, ";")
+	if not force and signature == lastBaitListSignature and not distMoved then
+		return
+	end
+
+	lastBaitListSignature = signature
+	lastBaitListDistances = currentDistances
+	updateBaitHeaderText()
+
+	for _, child in ipairs(baitListFrame:GetChildren()) do
+		if child:IsA("GuiObject") then
+			child:Destroy()
+		end
+	end
+
+	if #targets == 0 then
+		local emptyLbl = Instance.new("TextLabel")
+		emptyLbl.Size = UDim2.new(1, -8, 0, 26)
+		emptyLbl.BackgroundColor3 = Color3.fromRGB(32, 32, 38)
+		emptyLbl.Text = "No active bait targets"
+		emptyLbl.TextColor3 = Color3.fromRGB(170, 170, 180)
+		emptyLbl.Font = Enum.Font.Gotham
+		emptyLbl.TextSize = 11
+		emptyLbl.Parent = baitListFrame
+		Instance.new("UICorner", emptyLbl).CornerRadius = UDim.new(0, 6)
+		return
+	end
+
+	for i, entry in ipairs(targets) do
+		local rowHolder = Instance.new("Frame")
+		rowHolder.Size = UDim2.new(1, -8, 0, 32)
+		rowHolder.BackgroundColor3 = Color3.fromRGB(34, 42, 58)
+		rowHolder.Parent = baitListFrame
+		Instance.new("UICorner", rowHolder).CornerRadius = UDim.new(0, 6)
+
+		local rowLbl = Instance.new("TextLabel")
+		rowLbl.Size = UDim2.new(1, -104, 1, 0)
+		rowLbl.Position = UDim2.new(0, 6, 0, 0)
+		rowLbl.BackgroundTransparency = 1
+		rowLbl.TextXAlignment = Enum.TextXAlignment.Left
+		rowLbl.Text = string.format("#%d %s | %s | %dm", i, entry.modelName, entry.username, currentDistances[entry.player.UserId] or 0)
+		rowLbl.TextColor3 = Color3.fromRGB(240, 245, 255)
+		rowLbl.Font = Enum.Font.GothamBold
+		rowLbl.TextSize = 10
+		rowLbl.TextTruncate = Enum.TextTruncate.AtEnd
+		rowLbl.Parent = rowHolder
+
+		local tpBtn = Instance.new("TextButton")
+		tpBtn.Size = UDim2.new(0, 40, 0, 24)
+		tpBtn.Position = UDim2.new(1, -96, 0.5, -12)
+		tpBtn.BackgroundColor3 = Color3.fromRGB(50, 110, 180)
+		tpBtn.Text = "TP"
+		tpBtn.TextColor3 = Color3.new(1, 1, 1)
+		tpBtn.Font = Enum.Font.GothamBold
+		tpBtn.TextSize = 10
+		tpBtn.Parent = rowHolder
+		Instance.new("UICorner", tpBtn).CornerRadius = UDim.new(0, 5)
+
+		local stealRowBtn = Instance.new("TextButton")
+		stealRowBtn.Size = UDim2.new(0, 48, 0, 24)
+		stealRowBtn.Position = UDim2.new(1, -52, 0.5, -12)
+		stealRowBtn.BackgroundColor3 = Color3.fromRGB(45, 145, 70)
+		stealRowBtn.Text = "Steal"
+		stealRowBtn.TextColor3 = Color3.new(1, 1, 1)
+		stealRowBtn.Font = Enum.Font.GothamBold
+		stealRowBtn.TextSize = 10
+		stealRowBtn.Parent = rowHolder
+		Instance.new("UICorner", stealRowBtn).CornerRadius = UDim.new(0, 5)
+
+		local captured = entry
+		trackConnection(tpBtn.MouseButton1Click:Connect(function()
+			teleportToBaitEntry(captured)
+		end))
+
+		trackConnection(stealRowBtn.MouseButton1Click:Connect(function()
+			if stealMode == "toggle" then
+				notify("TURN OFF AUTO INSTA STEAL FIRST")
+				return
+			end
+			if stealMode == "burst" then
+				return
+			end
+			startStealMode("burst", captured)
+		end))
+	end
+end
+
+local farmingPage = pages.Farming
+
+local trapFarmBtn = Instance.new("TextButton")
+trapFarmBtn.LayoutOrder = 1
+trapFarmBtn.Size = UDim2.new(1, 0, 0, 38)
+trapFarmBtn.BackgroundColor3 = Color3.fromRGB(125, 115, 20)
+trapFarmBtn.Text = "Trap Farm"
+trapFarmBtn.TextColor3 = Color3.new(1, 1, 1)
+trapFarmBtn.Font = Enum.Font.GothamBold
+trapFarmBtn.TextSize = 12
+trapFarmBtn.Parent = farmingPage
+Instance.new("UICorner", trapFarmBtn).CornerRadius = UDim.new(0, 8)
+
+local tpBackBtn = Instance.new("TextButton")
+tpBackBtn.LayoutOrder = 2
+tpBackBtn.Size = UDim2.new(1, 0, 0, 38)
+tpBackBtn.BackgroundColor3 = Color3.fromRGB(50, 85, 150)
+tpBackBtn.Text = "TP Back"
+tpBackBtn.TextColor3 = Color3.new(1, 1, 1)
+tpBackBtn.Font = Enum.Font.GothamBold
+tpBackBtn.TextSize = 12
+tpBackBtn.Parent = farmingPage
+Instance.new("UICorner", tpBackBtn).CornerRadius = UDim.new(0, 8)
+
+trackConnection(trapFarmBtn.MouseButton1Click:Connect(function()
+	if not isOnTeam("Traps") then
+		notify("JOIN TRAPS TEAM")
+		return
+	end
+
+	local hrp = getHRP()
+	if not hrp then
+		return
+	end
+
+	savedReturnPosition = hrp.CFrame
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+	hrp.CFrame = savedReturnPosition + config.trapFarmOffset
+end))
+
+trackConnection(tpBackBtn.MouseButton1Click:Connect(function()
+	if not isOnTeam("Traps") then
+		notify("JOIN TRAPS TEAM")
+		return
+	end
+
+	if not savedReturnPosition then
+		notify("NO SAVED POSITION")
+		return
+	end
+
+	local hrp = getHRP()
+	if hrp then
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+		hrp.CFrame = savedReturnPosition
+	end
+end))
+
+local function makeCollapsibleSection(parent, ownerTabName, order, title, defaultOpen, listHeight)
+	local toggle = Instance.new("TextButton")
+	toggle.LayoutOrder = order
+	toggle.Size = UDim2.new(1, 0, 0, 26)
+	toggle.BackgroundColor3 = Color3.fromRGB(52, 52, 62)
+	toggle.TextXAlignment = Enum.TextXAlignment.Left
+	toggle.TextColor3 = Color3.fromRGB(255, 225, 120)
+	toggle.Font = Enum.Font.GothamBold
+	toggle.TextSize = 11
+	toggle.Parent = parent
+	Instance.new("UICorner", toggle).CornerRadius = UDim.new(0, 6)
+
+	local listFrame = Instance.new("ScrollingFrame")
+	listFrame.LayoutOrder = order + 1
+	listFrame.Size = UDim2.new(1, 0, 0, listHeight)
+	listFrame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+	listFrame.BorderSizePixel = 0
+	listFrame.ScrollBarThickness = 4
+	listFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+	listFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	listFrame.Visible = defaultOpen
+	listFrame.Parent = parent
+	Instance.new("UICorner", listFrame).CornerRadius = UDim.new(0, 8)
+
+	local layout = Instance.new("UIListLayout")
+	layout.Padding = UDim.new(0, 4)
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Parent = listFrame
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 4)
+	pad.PaddingBottom = UDim.new(0, 4)
+	pad.PaddingLeft = UDim.new(0, 4)
+	pad.PaddingRight = UDim.new(0, 4)
+	pad.Parent = listFrame
+
+	local isOpen = defaultOpen
+	local function syncLabel()
+		toggle.Text = string.format(" %s %s", isOpen and "▼" or "▶", title)
+	end
+	syncLabel()
+
+	trackConnection(toggle.MouseButton1Click:Connect(function()
+		isOpen = not isOpen
+		listFrame.Visible = isOpen
+		syncLabel()
+		if currentTabName == ownerTabName then
+			resizeFrameToActiveTab()
+		end
+	end))
+
+	table.insert(sectionResizeCallbacks, function()
+		if currentTabName == ownerTabName then
+			resizeFrameToActiveTab()
+		end
+	end)
+
+	return listFrame
+end
+
+local function addConfigBox(parentList, order, labelText, initialValue, onApply)
+	local holder = Instance.new("Frame")
+	holder.LayoutOrder = order
+	holder.Size = UDim2.new(1, 0, 0, 34)
+	holder.BackgroundColor3 = Color3.fromRGB(34, 42, 58)
+	holder.Parent = parentList
+	Instance.new("UICorner", holder).CornerRadius = UDim.new(0, 6)
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(0.62, -6, 1, 0)
+	lbl.Position = UDim2.new(0, 8, 0, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = labelText
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.TextColor3 = Color3.fromRGB(240, 245, 255)
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 11
+	lbl.TextTruncate = Enum.TextTruncate.AtEnd
+	lbl.Parent = holder
+
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(0.34, -4, 0, 24)
+	box.Position = UDim2.new(0.64, 0, 0.5, -12)
+	box.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+	box.Text = tostring(initialValue)
+	box.TextColor3 = Color3.fromRGB(140, 225, 255)
+	box.Font = Enum.Font.GothamBold
+	box.TextSize = 11
+	box.ClearTextOnFocus = false
+	box.Parent = holder
+	Instance.new("UICorner", box).CornerRadius = UDim.new(0, 6)
+
+	trackConnection(box.FocusLost:Connect(function()
+		local num = tonumber(box.Text)
+		if num then
+			onApply(num)
+			box.Text = tostring(num)
+		else
+			box.Text = tostring(initialValue)
+		end
+	end))
+end
+
+local autoTrapList = makeCollapsibleSection(farmingPage, "Farming", 3, "Auto Activate Trap (2)", true, 82)
+
+local autoTrapBtn = Instance.new("TextButton")
+autoTrapBtn.LayoutOrder = 1
+autoTrapBtn.Size = UDim2.new(1, 0, 0, 34)
+autoTrapBtn.BackgroundColor3 = Color3.fromRGB(115, 35, 35)
+autoTrapBtn.Text = "🔴 Auto Activate Trap OFF"
+autoTrapBtn.TextColor3 = Color3.new(1, 1, 1)
+autoTrapBtn.Font = Enum.Font.GothamBold
+autoTrapBtn.TextSize = 11
+autoTrapBtn.Parent = autoTrapList
+Instance.new("UICorner", autoTrapBtn).CornerRadius = UDim.new(0, 6)
+
+local function setAutoActivateTrap(enabled)
+	autoActivateTrapEnabled = enabled
+	autoTrapBtn.Text = autoActivateTrapEnabled and "🟢 Auto Activate Trap ON" or "🔴 Auto Activate Trap OFF"
+	autoTrapBtn.BackgroundColor3 = autoActivateTrapEnabled and Color3.fromRGB(0, 165, 70) or Color3.fromRGB(115, 35, 35)
+end
+
+trackConnection(autoTrapBtn.MouseButton1Click:Connect(function()
+	if not isOnTeam("Traps") and not autoActivateTrapEnabled then
+		notify("JOIN TRAPS TEAM")
+		return
+	end
+	setAutoActivateTrap(not autoActivateTrapEnabled)
+end))
+
+addConfigBox(autoTrapList, 2, "Snap Dist (studs)", config.autoTrapRadius, function(v)
+	config.autoTrapRadius = math.clamp(v, 0.5, 25)
+end)
+
+local configPage = pages.Configuration
+
+local stealConfigList = makeCollapsibleSection(configPage, "Configuration", 1, "Steal List (4)", true, 154)
+addConfigBox(stealConfigList, 1, "Burst Duration (s)", config.stealBurstDuration, function(v)
+	config.stealBurstDuration = math.clamp(v, 0.25, 10)
+end)
+addConfigBox(stealConfigList, 2, "Steal Cooldown (s)", config.stealCooldown, function(v)
+	config.stealCooldown = math.clamp(v, 0.05, 5)
+end)
+addConfigBox(stealConfigList, 3, "Max Steal Dist", config.maxStealRange, function(v)
+	config.maxStealRange = math.clamp(v, 50, 5000)
+end)
+addConfigBox(stealConfigList, 4, "Steal Y Offset", config.stealYOffset, function(v)
+	config.stealYOffset = math.clamp(v, -25, 25)
+end)
+
+local tpConfigList = makeCollapsibleSection(configPage, "Configuration", 3, "TP List (3)", true, 118)
+addConfigBox(tpConfigList, 1, "TP Offset X", config.trapFarmOffset.X, function(v)
+	config.trapFarmOffset = Vector3.new(math.clamp(v, -25000, 25000), config.trapFarmOffset.Y, config.trapFarmOffset.Z)
+end)
+addConfigBox(tpConfigList, 2, "TP Offset Y", config.trapFarmOffset.Y, function(v)
+	config.trapFarmOffset = Vector3.new(config.trapFarmOffset.X, math.clamp(v, -25000, 25000), config.trapFarmOffset.Z)
+end)
+addConfigBox(tpConfigList, 3, "TP Offset Z", config.trapFarmOffset.Z, function(v)
+	config.trapFarmOffset = Vector3.new(config.trapFarmOffset.X, config.trapFarmOffset.Y, math.clamp(v, -25000, 25000))
+end)
+
+local playerConfigList = makeCollapsibleSection(configPage, "Configuration", 5, "Player Config List (2)", true, 82)
+addConfigBox(playerConfigList, 1, "Speed Boost", config.speedBoostAmount, function(v)
+	config.speedBoostAmount = math.clamp(v, 10, 250)
+end)
+addConfigBox(playerConfigList, 2, "Fly Speed", config.flySpeed, function(v)
+	config.flySpeed = math.clamp(v, 15, 350)
+end)
+
+local visualPage = pages.Visual
+
+local playerVisualList = makeCollapsibleSection(visualPage, "Visual", 1, "Player Configure List (3)", true, 118)
+
+local speedBoostEnabled = false
+local speedBtn = Instance.new("TextButton")
+speedBtn.LayoutOrder = 1
+speedBtn.Size = UDim2.new(1, 0, 0, 34)
+speedBtn.BackgroundColor3 = Color3.fromRGB(115, 35, 35)
+speedBtn.Text = "🔴 Speed Boost OFF"
+speedBtn.TextColor3 = Color3.new(1, 1, 1)
+speedBtn.Font = Enum.Font.GothamBold
+speedBtn.TextSize = 11
+speedBtn.Parent = playerVisualList
+Instance.new("UICorner", speedBtn).CornerRadius = UDim.new(0, 6)
+
+local function setSpeedBoost(enabled)
+	speedBoostEnabled = enabled
+	speedBtn.Text = speedBoostEnabled and "🟢 Speed Boost ON" or "🔴 Speed Boost OFF"
+	speedBtn.BackgroundColor3 = speedBoostEnabled and Color3.fromRGB(0, 165, 70) or Color3.fromRGB(115, 35, 35)
+end
+
+trackConnection(speedBtn.MouseButton1Click:Connect(function()
+	setSpeedBoost(not speedBoostEnabled)
+end))
+
+local noclipBtn = Instance.new("TextButton")
+noclipBtn.LayoutOrder = 2
+noclipBtn.Size = UDim2.new(1, 0, 0, 34)
+noclipBtn.BackgroundColor3 = Color3.fromRGB(115, 35, 35)
+noclipBtn.Text = "🔴 Noclip OFF"
+noclipBtn.TextColor3 = Color3.new(1, 1, 1)
+noclipBtn.Font = Enum.Font.GothamBold
+noclipBtn.TextSize = 11
+noclipBtn.Parent = playerVisualList
+Instance.new("UICorner", noclipBtn).CornerRadius = UDim.new(0, 6)
+
+local flyBtn = Instance.new("TextButton")
+flyBtn.LayoutOrder = 3
+flyBtn.Size = UDim2.new(1, 0, 0, 34)
+flyBtn.BackgroundColor3 = Color3.fromRGB(115, 35, 35)
+flyBtn.Text = "🔴 Fly OFF"
+flyBtn.TextColor3 = Color3.new(1, 1, 1)
+flyBtn.Font = Enum.Font.GothamBold
+flyBtn.TextSize = 11
+flyBtn.Parent = playerVisualList
+Instance.new("UICorner", flyBtn).CornerRadius = UDim.new(0, 6)
+
+local ratVisualList = makeCollapsibleSection(visualPage, "Visual", 3, "Rat Visual List (3)", true, 124)
+
+local ratModelBtn = Instance.new("TextButton")
+ratModelBtn.LayoutOrder = 1
+ratModelBtn.Size = UDim2.new(1, 0, 0, 34)
+ratModelBtn.Font = Enum.Font.GothamBold
+ratModelBtn.TextSize = 11
+ratModelBtn.Parent = ratVisualList
+Instance.new("UICorner", ratModelBtn).CornerRadius = UDim.new(0, 6)
+
+local ratHighlightBtn = Instance.new("TextButton")
+ratHighlightBtn.LayoutOrder = 2
+ratHighlightBtn.Size = UDim2.new(1, 0, 0, 34)
+ratHighlightBtn.Font = Enum.Font.GothamBold
+ratHighlightBtn.TextSize = 11
+ratHighlightBtn.Parent = ratVisualList
+Instance.new("UICorner", ratHighlightBtn).CornerRadius = UDim.new(0, 6)
+
+local ratLabelBtn = Instance.new("TextButton")
+ratLabelBtn.LayoutOrder = 3
+ratLabelBtn.Size = UDim2.new(1, 0, 0, 34)
+ratLabelBtn.Font = Enum.Font.GothamBold
+ratLabelBtn.TextSize = 11
+ratLabelBtn.Parent = ratVisualList
+Instance.new("UICorner", ratLabelBtn).CornerRadius = UDim.new(0, 6)
+
+local trapVisualList = makeCollapsibleSection(visualPage, "Visual", 5, "Trap Visual List (3)", true, 124)
+
+local trapModelBtn = Instance.new("TextButton")
+trapModelBtn.LayoutOrder = 1
+trapModelBtn.Size = UDim2.new(1, 0, 0, 34)
+trapModelBtn.Font = Enum.Font.GothamBold
+trapModelBtn.TextSize = 11
+trapModelBtn.Parent = trapVisualList
+Instance.new("UICorner", trapModelBtn).CornerRadius = UDim.new(0, 6)
+
+local trapHighlightBtn = Instance.new("TextButton")
+trapHighlightBtn.LayoutOrder = 2
+trapHighlightBtn.Size = UDim2.new(1, 0, 0, 34)
+trapHighlightBtn.Font = Enum.Font.GothamBold
+trapHighlightBtn.TextSize = 11
+trapHighlightBtn.Parent = trapVisualList
+Instance.new("UICorner", trapHighlightBtn).CornerRadius = UDim.new(0, 6)
+
+local trapLabelBtn = Instance.new("TextButton")
+trapLabelBtn.LayoutOrder = 3
+trapLabelBtn.Size = UDim2.new(1, 0, 0, 34)
+trapLabelBtn.Font = Enum.Font.GothamBold
+trapLabelBtn.TextSize = 11
+trapLabelBtn.Parent = trapVisualList
+Instance.new("UICorner", trapLabelBtn).CornerRadius = UDim.new(0, 6)
+
+local instaTpList = makeCollapsibleSection(visualPage, "Visual", 7, "Insta Teleport List (1)", true, 48)
+
+local instaTpBtn = Instance.new("TextButton")
+instaTpBtn.LayoutOrder = 1
+instaTpBtn.Size = UDim2.new(1, 0, 0, 34)
+instaTpBtn.BackgroundColor3 = Color3.fromRGB(0, 165, 70)
+instaTpBtn.Text = "🟢 Insta Teleport ON"
+instaTpBtn.TextColor3 = Color3.new(1, 1, 1)
+instaTpBtn.Font = Enum.Font.GothamBold
+instaTpBtn.TextSize = 11
+instaTpBtn.Parent = instaTpList
+Instance.new("UICorner", instaTpBtn).CornerRadius = UDim.new(0, 6)
+
+local function setInstaTeleport(enabled)
+	instaTeleportEnabled = enabled
+	instaTpBtn.Text = instaTeleportEnabled and "🟢 Insta Teleport ON" or "🔴 Insta Teleport OFF"
+	instaTpBtn.BackgroundColor3 = instaTeleportEnabled and Color3.fromRGB(0, 165, 70) or Color3.fromRGB(115, 35, 35)
+	if not instaTeleportEnabled then
+		originLockActive = false
+		sessionOriginCFrame = nil
+		returningFromSteal = false
+	end
+end
+
+trackConnection(instaTpBtn.MouseButton1Click:Connect(function()
+	setInstaTeleport(not instaTeleportEnabled)
+end))
+
+local antiAfkList = makeCollapsibleSection(visualPage, "Visual", 9, "Anti AFK List (1)", true, 48)
+
+local antiAfkBtn = Instance.new("TextButton")
+antiAfkBtn.LayoutOrder = 1
+antiAfkBtn.Size = UDim2.new(1, 0, 0, 34)
+antiAfkBtn.BackgroundColor3 = Color3.fromRGB(115, 35, 35)
+antiAfkBtn.Text = "🔴 Anti AFK OFF"
+antiAfkBtn.TextColor3 = Color3.new(1, 1, 1)
+antiAfkBtn.Font = Enum.Font.GothamBold
+antiAfkBtn.TextSize = 11
+antiAfkBtn.Parent = antiAfkList
+Instance.new("UICorner", antiAfkBtn).CornerRadius = UDim.new(0, 6)
+
+local function setAntiAfk(enabled)
+	antiAfkEnabled = enabled
+	if antiAfkConnection then
+		antiAfkConnection:Disconnect()
+		antiAfkConnection = nil
+	end
+	if antiAfkEnabled and not scriptDestroyed then
+		antiAfkConnection = LocalPlayer.Idled:Connect(function()
+			if scriptDestroyed or not antiAfkEnabled then
+				return
+			end
+			pcall(function()
+				VirtualUser:CaptureController()
+				VirtualUser:ClickButton2(Vector2.new())
+			end)
+		end)
+		antiAfkBtn.Text = "🟢 Anti AFK ON"
+		antiAfkBtn.BackgroundColor3 = Color3.fromRGB(0, 165, 70)
+	else
+		antiAfkBtn.Text = "🔴 Anti AFK OFF"
+		antiAfkBtn.BackgroundColor3 = Color3.fromRGB(115, 35, 35)
+	end
+end
+
+trackConnection(antiAfkBtn.MouseButton1Click:Connect(function()
+	setAntiAfk(not antiAfkEnabled)
+end))
+
+local function styleLockedButton(btn, text)
+	btn.Text = text
+	btn.TextColor3 = Color3.fromRGB(170, 175, 190)
+	btn.BackgroundColor3 = Color3.fromRGB(52, 54, 62)
+end
+
+local function refreshEspButtons()
+	local onRats = isOnTeam("Rats")
+	local onTraps = isOnTeam("Traps")
+
+	if not onRats then
+		styleLockedButton(ratModelBtn, "🔒 Bait Model ESP (Rats Only)")
+		styleLockedButton(ratHighlightBtn, "🔒 Highlight ESP (Locked)")
+		styleLockedButton(ratLabelBtn, "🔒 Label ESP (Locked)")
+	elseif not ratVisualsEnabled then
+		ratModelBtn.Text = "🔴 Bait Model ESP OFF"
+		ratModelBtn.TextColor3 = Color3.new(1, 1, 1)
+		ratModelBtn.BackgroundColor3 = Color3.fromRGB(115, 35, 35)
+		styleLockedButton(ratHighlightBtn, "🔒 Highlight ESP (Locked)")
+		styleLockedButton(ratLabelBtn, "🔒 Label ESP (Locked)")
+	else
+		ratModelBtn.Text = "🟢 Bait Model ESP ON"
+		ratModelBtn.TextColor3 = Color3.new(1, 1, 1)
+		ratModelBtn.BackgroundColor3 = Color3.fromRGB(0, 165, 70)
+
+		ratHighlightBtn.Text = ratHighlightEnabled and "🟢 Highlight ESP ON" or "🔴 Highlight ESP OFF"
+		ratHighlightBtn.TextColor3 = Color3.new(1, 1, 1)
+		ratHighlightBtn.BackgroundColor3 = ratHighlightEnabled and Color3.fromRGB(0, 145, 65) or Color3.fromRGB(115, 35, 35)
+
+		ratLabelBtn.Text = ratLabelEnabled and "🟢 Label ESP ON" or "🔴 Label ESP OFF"
+		ratLabelBtn.TextColor3 = Color3.new(1, 1, 1)
+		ratLabelBtn.BackgroundColor3 = ratLabelEnabled and Color3.fromRGB(0, 145, 65) or Color3.fromRGB(115, 35, 35)
+	end
+
+	if not onTraps then
+		styleLockedButton(trapModelBtn, "🔒 Rat ESP (Traps Only)")
+		styleLockedButton(trapHighlightBtn, "🔒 Highlight ESP (Locked)")
+		styleLockedButton(trapLabelBtn, "🔒 Label ESP (Locked)")
+	elseif not trapVisualsEnabled then
+		trapModelBtn.Text = "🔴 Rat ESP OFF"
+		trapModelBtn.TextColor3 = Color3.new(1, 1, 1)
+		trapModelBtn.BackgroundColor3 = Color3.fromRGB(115, 35, 35)
+		styleLockedButton(trapHighlightBtn, "🔒 Highlight ESP (Locked)")
+		styleLockedButton(trapLabelBtn, "🔒 Label ESP (Locked)")
+	else
+		trapModelBtn.Text = "🟢 Rat ESP ON"
+		trapModelBtn.TextColor3 = Color3.new(1, 1, 1)
+		trapModelBtn.BackgroundColor3 = Color3.fromRGB(0, 165, 70)
+
+		trapHighlightBtn.Text = trapHighlightEnabled and "🟢 Highlight ESP ON" or "🔴 Highlight ESP OFF"
+		trapHighlightBtn.TextColor3 = Color3.new(1, 1, 1)
+		trapHighlightBtn.BackgroundColor3 = trapHighlightEnabled and Color3.fromRGB(0, 145, 65) or Color3.fromRGB(115, 35, 35)
+
+		trapLabelBtn.Text = trapLabelEnabled and "🟢 Label ESP ON" or "🔴 Label ESP OFF"
+		trapLabelBtn.TextColor3 = Color3.new(1, 1, 1)
+		trapLabelBtn.BackgroundColor3 = trapLabelEnabled and Color3.fromRGB(0, 145, 65) or Color3.fromRGB(115, 35, 35)
+	end
+end
+
+local function clearVisualTable(tbl)
+	for _, entry in pairs(tbl) do
+		if entry.highlight and entry.highlight.Parent then
+			entry.highlight:Destroy()
+		end
+		if entry.billboard and entry.billboard.Parent then
+			entry.billboard:Destroy()
+		end
+	end
+	table.clear(tbl)
+end
+
+local function ensureVisualForItem(tbl, item, tagPrefix, color)
+	local adornee = getAdorneePart(item)
+	if not adornee then
+		return nil
+	end
+
+	local entry = tbl[item]
+	if not entry then
+		local hl = Instance.new("Highlight")
+		hl.Name = tagPrefix .. "Highlight"
+		hl.FillTransparency = 0.72
+		hl.OutlineTransparency = 0
+		hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+		hl.Adornee = item
+		hl.Parent = CoreGui
+
+		local bb = Instance.new("BillboardGui")
+		bb.Name = tagPrefix .. "Tag"
+		bb.Size = UDim2.fromOffset(240, 28)
+		bb.StudsOffset = Vector3.new(0, 6.2, 0)
+		bb.AlwaysOnTop = true
+		bb.Adornee = adornee
+		bb.Parent = CoreGui
+
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.fromScale(1, 1)
+		lbl.BackgroundTransparency = 1
+		lbl.TextColor3 = Color3.new(1, 1, 1)
+		lbl.TextStrokeTransparency = 0.15
+		lbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+		lbl.Font = Enum.Font.GothamBold
+		lbl.TextSize = 13
+		lbl.TextScaled = false
+		lbl.Parent = bb
+
+		entry = { highlight = hl, billboard = bb, label = lbl, lastDist = nil }
+		tbl[item] = entry
+	end
+
+	entry.highlight.FillColor = color
+	entry.highlight.OutlineColor = color
+	entry.billboard.Adornee = adornee
+	entry.billboard.StudsOffset = Vector3.new(0, 6.2, 0)
+	return entry
+end
+
+local function syncRatBaitVisuals()
+	if not isOnTeam("Rats") or not ratVisualsEnabled or scriptDestroyed then
+		clearVisualTable(ratVisualEntries)
+		return
+	end
+
+	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	local origin = hrp and hrp.Position or Camera.CFrame.Position
+	local activeItems = {}
+	local baitsFolder = getRuntimeFolder("Baits")
+
+	if baitsFolder then
+		for _, item in ipairs(baitsFolder:GetDescendants()) do
+			if item:IsA("Model") or item:IsA("BasePart") then
+				local uid = item:GetAttribute("UserId")
+				if uid ~= nil and not isBlockedUserId(uid) then
+					activeItems[item] = true
+					local entry = ensureVisualForItem(ratVisualEntries, item, "BaitModel", Color3.fromRGB(255, 200, 40))
+					if entry then
+						entry.highlight.Enabled = ratHighlightEnabled
+						entry.billboard.Enabled = ratLabelEnabled
+						if ratLabelEnabled then
+							local cf = getModelCFrame(item)
+							local dist = cf and math.floor((cf.Position - origin).Magnitude + 0.5) or 0
+							if entry.lastDist == nil or math.abs(dist - entry.lastDist) >= config.distanceStepStuds then
+								entry.lastDist = dist
+								local username = resolveUsername(uid)
+								entry.label.Text = string.format("%s | %s | %dm", item.Name, username, dist)
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	for item, entry in pairs(ratVisualEntries) do
+		if not activeItems[item] or item.Parent == nil then
+			if entry.highlight then entry.highlight:Destroy() end
+			if entry.billboard then entry.billboard:Destroy() end
+			ratVisualEntries[item] = nil
+		end
+	end
+end
+
+local function syncTrapRatVisuals()
+	if not isOnTeam("Traps") or not trapVisualsEnabled or scriptDestroyed then
+		clearVisualTable(trapVisualEntries)
+		return
+	end
+
+	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	local origin = hrp and hrp.Position or Camera.CFrame.Position
+	local activeTargets = {}
+	local charsFolder = getRuntimeFolder("Characters")
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and not isBlockedPlayer(plr) and plr.Team and plr.Team.Name == "Rats" then
+			local targetModel = findRuntimeCharacterForPlayer(plr, charsFolder)
+			if targetModel and targetModel.Parent then
+				activeTargets[targetModel] = true
+				local entry = ensureVisualForItem(trapVisualEntries, targetModel, "RatEsp", Color3.fromRGB(255, 85, 85))
+				if entry then
+					entry.highlight.Enabled = trapHighlightEnabled
+					entry.billboard.Enabled = trapLabelEnabled
+					if trapLabelEnabled then
+						local cf = getModelCFrame(targetModel)
+						local dist = cf and math.floor((cf.Position - origin).Magnitude + 0.5) or 0
+						if entry.lastDist == nil or math.abs(dist - entry.lastDist) >= config.distanceStepStuds then
+							entry.lastDist = dist
+							entry.label.Text = string.format("RAT | %s | %dm", plr.Name, dist)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	for item, entry in pairs(trapVisualEntries) do
+		if not activeTargets[item] or item.Parent == nil then
+			if entry.highlight then entry.highlight:Destroy() end
+			if entry.billboard then entry.billboard:Destroy() end
+			trapVisualEntries[item] = nil
+		end
+	end
+end
+
+refreshTeamVisualLocks = function()
+	if not isOnTeam("Rats") then
+		clearVisualTable(ratVisualEntries)
+	end
+	if not isOnTeam("Traps") then
+		clearVisualTable(trapVisualEntries)
+	end
+	refreshEspButtons()
+end
+
+trackConnection(LocalPlayer:GetPropertyChangedSignal("Team"):Connect(function()
+	if scriptDestroyed then
+		return
+	end
+	refreshTeamVisualLocks()
+	if not isOnTeam("Traps") and autoActivateTrapEnabled then
+		setAutoActivateTrap(false)
+	end
+end))
+
+trackConnection(ratModelBtn.MouseButton1Click:Connect(function()
+	if not isOnTeam("Rats") then
+		notify("JOIN RATS TEAM")
+		return
+	end
+	ratVisualsEnabled = not ratVisualsEnabled
+	refreshEspButtons()
+	syncRatBaitVisuals()
+end))
+
+trackConnection(ratHighlightBtn.MouseButton1Click:Connect(function()
+	if not isOnTeam("Rats") or not ratVisualsEnabled then
+		notify("TURN ON BAIT MODEL ESP FIRST")
+		return
+	end
+	ratHighlightEnabled = not ratHighlightEnabled
+	refreshEspButtons()
+	syncRatBaitVisuals()
+end))
+
+trackConnection(ratLabelBtn.MouseButton1Click:Connect(function()
+	if not isOnTeam("Rats") or not ratVisualsEnabled then
+		notify("TURN ON BAIT MODEL ESP FIRST")
+		return
+	end
+	ratLabelEnabled = not ratLabelEnabled
+	refreshEspButtons()
+	syncRatBaitVisuals()
+end))
+
+trackConnection(trapModelBtn.MouseButton1Click:Connect(function()
+	if not isOnTeam("Traps") then
+		notify("JOIN TRAPS TEAM")
+		return
+	end
+	trapVisualsEnabled = not trapVisualsEnabled
+	refreshEspButtons()
+	syncTrapRatVisuals()
+end))
+
+trackConnection(trapHighlightBtn.MouseButton1Click:Connect(function()
+	if not isOnTeam("Traps") or not trapVisualsEnabled then
+		notify("TURN ON RAT ESP FIRST")
+		return
+	end
+	trapHighlightEnabled = not trapHighlightEnabled
+	refreshEspButtons()
+	syncTrapRatVisuals()
+end))
+
+trackConnection(trapLabelBtn.MouseButton1Click:Connect(function()
+	if not isOnTeam("Traps") or not trapVisualsEnabled then
+		notify("TURN ON RAT ESP FIRST")
+		return
+	end
+	trapLabelEnabled = not trapLabelEnabled
+	refreshEspButtons()
+	syncTrapRatVisuals()
+end))
+
+local function stopFly()
+	flyEnabled = false
+	if flyBodyVelocity then
+		flyBodyVelocity:Destroy()
+		flyBodyVelocity = nil
+	end
+	if flyBodyGyro then
+		flyBodyGyro:Destroy()
+		flyBodyGyro = nil
+	end
+	local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum.PlatformStand = false
+	end
+	flyBtn.Text = "🔴 Fly OFF"
+	flyBtn.BackgroundColor3 = Color3.fromRGB(115, 35, 35)
+end
+
+local function startFly()
+	if scriptDestroyed then
+		return
+	end
+	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+	if not hrp or not hum then
+		return
+	end
+	stopFly()
+	flyEnabled = true
+	hum.PlatformStand = true
+
+	flyBodyVelocity = Instance.new("BodyVelocity")
+	flyBodyVelocity.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
+	flyBodyVelocity.Velocity = Vector3.zero
+	flyBodyVelocity.Parent = hrp
+
+	flyBodyGyro = Instance.new("BodyGyro")
+	flyBodyGyro.MaxTorque = Vector3.new(math.huge, math.huge, math.huge)
+	flyBodyGyro.P = 1e4
+	flyBodyGyro.CFrame = Camera.CFrame
+	flyBodyGyro.Parent = hrp
+
+	flyBtn.Text = "🟢 Fly ON"
+	flyBtn.BackgroundColor3 = Color3.fromRGB(0, 165, 70)
+end
+
+trackConnection(flyBtn.MouseButton1Click:Connect(function()
+	if flyEnabled then
+		stopFly()
+	else
+		startFly()
+	end
+end))
+
+local function restoreNoclipCollisions()
+	for part, prevCollide in pairs(savedPartCollisions) do
+		if part and part.Parent then
+			part.CanCollide = prevCollide
+		end
+	end
+	table.clear(savedPartCollisions)
+end
+
+local function setNoclip(enabled)
+	noclipEnabled = enabled
+	noclipBtn.Text = noclipEnabled and "🟢 Noclip ON" or "🔴 Noclip OFF"
+	noclipBtn.BackgroundColor3 = noclipEnabled and Color3.fromRGB(0, 165, 70) or Color3.fromRGB(115, 35, 35)
+	if not noclipEnabled then
+		restoreNoclipCollisions()
+	end
+end
+
+trackConnection(noclipBtn.MouseButton1Click:Connect(function()
+	setNoclip(not noclipEnabled)
+end))
+
+local draggingOpenClose = false
+local movedWhileDragging = false
+local dragInputObj
+local dragStartPos
+local buttonStartPos
+local dragThreshold = 6
+
+local function applyFrameVisibility()
+	frame.Visible = frameVisible
+	openCloseBtn.Text = frameVisible and "Close GUI" or "Open GUI"
+	openCloseBtn.BackgroundColor3 = frameVisible and Color3.fromRGB(45, 45, 45) or Color3.fromRGB(0, 140, 70)
+end
+
+trackConnection(openCloseBtn.InputBegan:Connect(function(input)
+	if scriptDestroyed then
+		return
+	end
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		draggingOpenClose = true
+		movedWhileDragging = false
+		dragInputObj = input
+		dragStartPos = input.Position
+		buttonStartPos = openCloseBtn.Position
+
+		trackConnection(input.Changed:Connect(function()
+			if input.UserInputState == Enum.UserInputState.End then
+				if not scriptDestroyed and draggingOpenClose and not movedWhileDragging then
+					frameVisible = not frameVisible
+					applyFrameVisibility()
+				end
+				draggingOpenClose = false
+				dragInputObj = nil
+			end
+		end))
+	end
+end))
+
+trackConnection(openCloseBtn.InputChanged:Connect(function(input)
+	if scriptDestroyed then
+		return
+	end
+	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+		if draggingOpenClose then
+			dragInputObj = input
+		end
+	end
+end))
+
+trackConnection(UserInputService.InputChanged:Connect(function(input)
+	if scriptDestroyed or not draggingOpenClose or input ~= dragInputObj then
+		return
+	end
+	local delta = input.Position - dragStartPos
+	if delta.Magnitude >= dragThreshold then
+		movedWhileDragging = true
+	end
+	if movedWhileDragging then
+		openCloseBtn.Position = UDim2.new(
+			buttonStartPos.X.Scale,
+			buttonStartPos.X.Offset + delta.X,
+			buttonStartPos.Y.Scale,
+			buttonStartPos.Y.Offset + delta.Y
+		)
+	end
+end))
+
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Size = UDim2.new(0, 28, 0, 28)
+toggleBtn.Position = UDim2.new(1, -32, 0, 0)
+toggleBtn.BackgroundTransparency = 1
+toggleBtn.Text = "-"
+toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleBtn.Font = Enum.Font.GothamBold
+toggleBtn.TextSize = 18
+toggleBtn.ZIndex = 10
+toggleBtn.Parent = frame
+
+trackConnection(toggleBtn.MouseButton1Click:Connect(function()
+	minimized = not minimized
+	toggleBtn.Text = minimized and "+" or "-"
+	tabBar.Visible = not minimized
+	for tabName, page in pairs(pages) do
+		page.Visible = (not minimized) and (tabName == currentTabName)
+	end
+	resizeFrameToActiveTab()
+end))
+
+destroyAllScriptFeatures = function()
+	if scriptDestroyed then
+		return
+	end
+	scriptDestroyed = true
+	confirmDestroyArmed = false
+
+	stopSteal(false)
+	setSpeedBoost(false)
+	setNoclip(false)
+	stopFly()
+	setAntiAfk(false)
+	setInstaTeleport(false)
+	setAutoActivateTrap(false)
+	table.clear(baitClaimExpiry)
+
+	ratVisualsEnabled = false
+	ratHighlightEnabled = false
+	ratLabelEnabled = false
+	trapVisualsEnabled = false
+	trapHighlightEnabled = false
+	trapLabelEnabled = false
+	refreshEspButtons()
+	clearVisualTable(ratVisualEntries)
+	clearVisualTable(trapVisualEntries)
+
+	Camera.CameraType = Enum.CameraType.Custom
+	local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	if hum then
+		hum.PlatformStand = false
+		Camera.CameraSubject = hum
+	elseif hrp then
+		Camera.CameraSubject = hrp
+	end
+
+	for _, conn in ipairs(connections) do
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+	table.clear(connections)
+
+	if screenGui and screenGui.Parent then
+		screenGui:Destroy()
+	end
+end
+
+trackConnection(LocalPlayer.CharacterAdded:Connect(function()
+	if scriptDestroyed then
+		return
+	end
+	table.clear(savedPartCollisions)
+	table.clear(baitClaimExpiry)
+	originLockActive = false
+	sessionOriginCFrame = nil
+	returningFromSteal = false
+	stopSteal(false)
+	if flyEnabled then
+		task.wait(0.25)
+		startFly()
+	end
+end))
+
+refreshEspButtons()
+switchTab("Main")
+refreshBaitList(true)
+
+trackConnection(RunService.Stepped:Connect(function()
+	if scriptDestroyed or not noclipEnabled then
+		return
+	end
+	local char = LocalPlayer.Character
+	if not char then
+		return
+	end
+	for _, part in ipairs(char:GetDescendants()) do
+		if part:IsA("BasePart") then
+			if savedPartCollisions[part] == nil then
+				savedPartCollisions[part] = part.CanCollide
+			end
+			if part.CanCollide then
+				part.CanCollide = false
+			end
+		end
+	end
+end))
+
+trackConnection(RunService.RenderStepped:Connect(function(dt)
+	if scriptDestroyed then
+		return
+	end
+
+	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	local humanoid = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+	if not hrp or not humanoid then
+		return
+	end
+
+	if flyEnabled and flyBodyVelocity and flyBodyGyro then
+		local camCF = Camera.CFrame
+		local look = camCF.LookVector
+		local right = camCF.RightVector
+		local moveVec = Vector3.zero
+
+		if not UserInputService:GetFocusedTextBox() then
+			if UserInputService:IsKeyDown(Enum.KeyCode.W) then
+				moveVec += look
+			end
+			if UserInputService:IsKeyDown(Enum.KeyCode.S) then
+				moveVec -= look
+			end
+			if UserInputService:IsKeyDown(Enum.KeyCode.D) then
+				moveVec += right
+			end
+			if UserInputService:IsKeyDown(Enum.KeyCode.A) then
+				moveVec -= right
+			end
+			if UserInputService:IsKeyDown(Enum.KeyCode.Space) or UserInputService:IsKeyDown(Enum.KeyCode.E) then
+				moveVec += Vector3.new(0, 1, 0)
+			end
+			if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.Q) then
+				moveVec -= Vector3.new(0, 1, 0)
+			end
+		end
+
+		if moveVec.Magnitude == 0 and humanoid.MoveDirection.Magnitude > 0 then
+			local md = humanoid.MoveDirection
+			local forwardAmt = md:Dot(Vector3.new(look.X, 0, look.Z))
+			local rightAmt = md:Dot(Vector3.new(right.X, 0, right.Z))
+			moveVec = (look * forwardAmt) + (right * rightAmt)
+		end
+
+		flyBodyVelocity.Velocity = moveVec.Magnitude > 0 and (moveVec.Unit * config.flySpeed) or Vector3.zero
+		flyBodyGyro.CFrame = camCF
+		return
+	end
+
+	if speedBoostEnabled then
+		local moveDir = humanoid.MoveDirection
+		if moveDir.Magnitude > 0 then
+			hrp.CFrame = hrp.CFrame + moveDir.Unit * config.speedBoostAmount * dt
+		end
+	end
+end))
+
+trackConnection(RunService.Heartbeat:Connect(function()
+	if scriptDestroyed then
+		return
+	end
+
+	local now = os.clock()
+
+	if autoActivateTrapEnabled and isOnTeam("Traps") and (now - lastAutoTrapFire >= config.autoTrapCooldown) then
+		local baitsFolder = getRuntimeFolder("Baits")
+		local charsFolder = getRuntimeFolder("Characters")
+		local ownBaitModel, ownBaitCF = findBaitForUserId(LocalPlayer.UserId, baitsFolder, true)
+		if ownBaitCF then
+			local triggered = false
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if plr ~= LocalPlayer and not isBlockedPlayer(plr) then
+					local charModel = findRuntimeCharacterForPlayer(plr, charsFolder)
+					local cf = getModelCFrame(charModel)
+					if cf and (cf.Position - ownBaitCF.Position).Magnitude <= config.autoTrapRadius then
+						triggered = true
+						break
+					end
+				end
+			end
+			if triggered then
+				lastAutoTrapFire = now
+				fireOwnBaitSnap(ownBaitModel, ownBaitCF.Position)
+			end
+		end
+	end
+
+	if stealMode == nil or returningFromSteal then
+		return
+	end
+
+	if stealMode == "burst" and now >= stealDeadline then
+		stopSteal(true)
+		return
+	end
+
+	if not isOnTeam("Rats") then
+		stopSteal(false)
+		notify("JOIN RATS TEAM")
+		return
+	end
+
+	if activeStealTarget and isBlockedPlayer(activeStealTarget) then
+		advanceToNextBaitTarget(Vector3.zero)
+		return
+	end
+
+	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		stopSteal(false)
+		return
+	end
+
+	local charsFolder = getRuntimeFolder("Characters")
+	local baitsFolder = getRuntimeFolder("Baits")
+
+	if now - lastStackRefresh >= 0.4 then
+		rebuildStackQueue(hrp.Position, false)
+	end
+
+	local currentChar = activeStealTarget and findRuntimeCharacterForPlayer(activeStealTarget, charsFolder)
+	local currentHasBait = activeStealTarget and playerHasBait(activeStealTarget, currentChar)
+
+	if not activeStealTarget or not currentHasBait or (now - activeTargetAcquiredAt >= config.baitClaimCooldown and isBaitClaimCoolingDown(activeStealBaitKey, now)) then
+		advanceToNextBaitTarget(hrp.Position)
+		if not acquireStealTarget(nil, false) then
+			if stealMode == "toggle" then
+				rebuildStackQueue(hrp.Position, true)
+				acquireStealTarget(nil, false)
+			elseif stealMode == "burst" then
+				stopSteal(true)
+			end
+		end
+		return
+	end
+
+	local giftPrompt = getGiftPrompt(currentChar)
+	if giftPrompt then
+		giftPrompt.Enabled = false
+	end
+
+	local latestBaitModel, latestBaitCFrame = findBaitForUserId(activeStealTarget.UserId, baitsFolder, false)
+	if latestBaitCFrame then
+		if (latestBaitCFrame.Position - hrp.Position).Magnitude > config.maxStealRange then
+			advanceToNextBaitTarget(hrp.Position)
+			return
+		end
+		activeStealBaitModel = latestBaitModel
+		activeStealBaitKey = makeBaitKey(activeStealTarget.UserId, latestBaitModel)
+		activeStealCFrame = latestBaitCFrame
+	end
+
+	local snapPos
+	if activeStealCFrame then
+		snapPos = activeStealCFrame.Position + Vector3.new(0, config.stealYOffset, 0)
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+		hrp.CFrame = CFrame.new(snapPos)
+	end
+
+	if now - lastStealFire >= config.stealFireInterval then
+		lastStealFire = now
+		if not activeStealPrompt or not activeStealPrompt.Parent then
+			activeStealPrompt = resolveStealPrompt(activeStealBaitModel, baitsFolder, currentChar, hrp.Position)
+		end
+		if activeStealPrompt and fireStealPrompt(activeStealPrompt) then
+			markBaitClaimed(activeStealBaitKey, config.baitClaimCooldown)
+		end
+		if snapPos then
+			fireStackedPromptsAround(snapPos, config.stackRadius, now)
+		end
+	end
+end))
+
+task.spawn(function()
+	while not scriptDestroyed do
+		if frameVisible and not minimized and pages.Main.Visible then
+			pcall(refreshBaitList, false)
+		end
+		if isOnTeam("Rats") and ratVisualsEnabled then
+			pcall(syncRatBaitVisuals)
+		end
+		if isOnTeam("Traps") and trapVisualsEnabled then
+			pcall(syncTrapRatVisuals)
+		end
+		task.wait(config.baitListInterval)
+	end
+end)
