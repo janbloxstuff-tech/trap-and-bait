@@ -18,7 +18,6 @@ local config = {
 	stealFireInterval = 0.03,
 	stealCooldown = 0.35,
 	promptSearchRadius = 15,
-	baitClaimCooldown = 0.55,
 	trapFarmOffset = Vector3.new(0, 10000, 0),
 	autoTrapRadius = 1,
 	autoTrapHoldDuration = 1,
@@ -37,7 +36,6 @@ local cachedRuntime
 local cachedBaitsFolder
 local cachedCharsFolder
 local usernameCache = {}
-local baitClaimExpiry = {}
 local ratTrapDwellStart = {}
 local ratLastPos = {}
 local ratLastMoveTime = {}
@@ -65,8 +63,6 @@ local antiAfkEnabled = false
 local antiAfkConnection
 local instaTeleportEnabled = true
 local autoActivateTrapEnabled = false
-local autoStateChangeEnabled = false
-local shieldEmptyActive = false
 local lastAutoTrapFire = 0
 
 local function trackConnection(conn)
@@ -289,19 +285,6 @@ local function isCharacterRagdolled(charModel, plr)
 	return false
 end
 
-local function hasShieldAttribute(charModel, plr)
-	if charModel and charModel:GetAttribute("Shield") == true then
-		return true
-	end
-	if plr and plr.Character and plr.Character ~= charModel and plr.Character:GetAttribute("Shield") == true then
-		return true
-	end
-	if plr and plr:GetAttribute("Shield") == true then
-		return true
-	end
-	return false
-end
-
 local function getStealSpeedBonus(charModel, plr)
 	local bonus = 0
 	local sources = { charModel, plr and plr.Character, plr, LocalPlayer.Character, LocalPlayer }
@@ -321,12 +304,31 @@ local function getPredictedHoldDuration(baseHold, charModel, plr)
 	return math.max(0.05, (baseHold or config.autoTrapHoldDuration) - speedBonus)
 end
 
-local function findNearestProximityPrompt(originPart, maxDist)
+local function findNearestProximityPrompt(originPart, rootItem, maxDist)
 	if not originPart then
 		return nil
 	end
 	local bestDist = math.huge
 	local bestPrompt
+
+	if rootItem then
+		for _, desc in ipairs(rootItem:GetDescendants()) do
+			if desc:IsA("ProximityPrompt") and desc.Name ~= "GiftPrompt" then
+				local part = desc.Parent
+				if part and part:IsA("Attachment") then
+					part = part.Parent
+				end
+				local dist = (part and part:IsA("BasePart")) and (part.Position - originPart.Position).Magnitude or 0
+				if dist < bestDist and dist <= math.max(maxDist, (desc.MaxActivationDistance or 0) + 12) then
+					bestDist = dist
+					bestPrompt = desc
+				end
+			end
+		end
+		if bestPrompt then
+			return bestPrompt
+		end
+	end
 
 	for _, desc in ipairs(workspace:GetDescendants()) do
 		if desc:IsA("ProximityPrompt") and desc.Parent and desc.Parent:IsA("BasePart") and desc.Name ~= "GiftPrompt" then
@@ -381,6 +383,7 @@ local function fireBridgeBatch(funcName, argsTable)
 	if not dataRemote then
 		return false
 	end
+
 	local batchPayload = {
 		{
 			Function = funcName,
@@ -388,6 +391,7 @@ local function fireBridgeBatch(funcName, argsTable)
 		},
 		"\xEB",
 	}
+
 	local ok = pcall(function()
 		dataRemote:FireServer(batchPayload)
 	end)
@@ -400,12 +404,17 @@ local function fireBridgeBatch(funcName, argsTable)
 end
 
 local function fireOwnBaitSnap(ownBaitModel, ownBaitPos, targetRat, targetChar)
-	local sentRemote = fireBridgeBatch("RequestSnap", {})
-	local prompt = ownBaitModel and ownBaitModel:FindFirstChildWhichIsA("ProximityPrompt", true)
-	if prompt then
-		fireStealPrompt(prompt)
+	local targetUserId = targetRat and targetRat.UserId or nil
+	local sentRemote = fireBridgeBatch("RequestSnap", { targetUserId, ownBaitPos })
+
+	if not sentRemote then
+		local prompt = ownBaitModel and ownBaitModel:FindFirstChildWhichIsA("ProximityPrompt", true)
+		if prompt then
+			return fireStealPrompt(prompt)
+		end
 	end
-	return sentRemote or (prompt ~= nil)
+
+	return sentRemote
 end
 
 local lastNotifyTime = 0
@@ -444,70 +453,75 @@ local function notify(msg)
 	end)
 end
 
-local function fireRequestStateChange(argsTable, bypassTeamCheck)
-	if scriptDestroyed then
-		return false
+local function resolveTrapperBaitTarget(plr, baitsFolder)
+	if not plr or plr == LocalPlayer or isBlockedPlayer(plr) then
+		return nil, nil
 	end
-	local isEmptyPayload = (type(argsTable) ~= "table" or #argsTable == 0)
-	if isEmptyPayload and not bypassTeamCheck and not isOnTeam("Players") then
-		notify("PLAYERS TEAM ONLY")
-		return false
+	if not plr.Team or plr.Team.Name ~= "Traps" then
+		return nil, nil
 	end
-	local ok = fireBridgeBatch("RequestStateChange", argsTable or {})
-	if not ok then
-		notify("REMOTE NOT FOUND")
+
+	local baitModel, baitCFrame = findBaitForUserId(plr.UserId, baitsFolder, false)
+	if baitModel and baitCFrame then
+		return baitModel, baitCFrame
 	end
-	return ok
+
+	local char = plr.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if hrp then
+		return char, hrp.CFrame
+	end
+
+	return nil, nil
 end
 
-local function findNearestTrapper(originPos, preferredPlayer)
-	if preferredPlayer and preferredPlayer ~= LocalPlayer and not isBlockedPlayer(preferredPlayer) then
-		local pChar = preferredPlayer.Character
-		local pHRP = pChar and pChar:FindFirstChild("HumanoidRootPart")
-		if pHRP and preferredPlayer.Team and preferredPlayer.Team.Name == "Traps" then
-			return preferredPlayer, pHRP, (pHRP.Position - originPos).Magnitude
+local function findNearestTrapperBait(originPos, preferredPlayer)
+	local baitsFolder = getRuntimeFolder("Baits")
+
+	if preferredPlayer then
+		local baitItem, baitCF = resolveTrapperBaitTarget(preferredPlayer, baitsFolder)
+		if baitItem and baitCF then
+			return preferredPlayer, baitItem, baitCF, (baitCF.Position - originPos).Magnitude
 		end
 	end
 
 	local bestDist = math.huge
 	local bestPlayer
-	local bestHRP
+	local bestItem
+	local bestCF
 
 	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= LocalPlayer and not isBlockedPlayer(plr) and plr.Team and plr.Team.Name == "Traps" then
-			local char = plr.Character
-			local hrp = char and char:FindFirstChild("HumanoidRootPart")
-			if hrp then
-				local dist = (hrp.Position - originPos).Magnitude
-				if dist < bestDist then
-					bestDist = dist
-					bestPlayer = plr
-					bestHRP = hrp
-				end
+		local baitItem, baitCF = resolveTrapperBaitTarget(plr, baitsFolder)
+		if baitItem and baitCF then
+			local dist = (baitCF.Position - originPos).Magnitude
+			if dist < bestDist then
+				bestDist = dist
+				bestPlayer = plr
+				bestItem = baitItem
+				bestCF = baitCF
 			end
 		end
 	end
 
-	return bestPlayer, bestHRP, bestDist
+	return bestPlayer, bestItem, bestCF, bestDist
 end
 
 local function collectTrapperTargets(originPos)
+	local baitsFolder = getRuntimeFolder("Baits")
 	local list = {}
+
 	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= LocalPlayer and not isBlockedPlayer(plr) and plr.Team and plr.Team.Name == "Traps" then
-			local char = plr.Character
-			local hrp = char and char:FindFirstChild("HumanoidRootPart")
-			if hrp then
-				local dist = (hrp.Position - originPos).Magnitude
-				table.insert(list, {
-					player = plr,
-					username = plr.Name,
-					hrp = hrp,
-					cframe = hrp.CFrame,
-					dist = dist,
-					modelName = char.Name,
-				})
-			end
+		local baitItem, baitCF = resolveTrapperBaitTarget(plr, baitsFolder)
+		if baitItem and baitCF then
+			local dist = (baitCF.Position - originPos).Magnitude
+			table.insert(list, {
+				player = plr,
+				username = plr.Name,
+				baitItem = baitItem,
+				cframe = baitCF,
+				dist = dist,
+				modelName = baitItem.Name,
+			})
 		end
 	end
 
@@ -598,6 +612,7 @@ local minimized = false
 local frameVisible = true
 local destroyAllScriptFeatures
 local refreshTeamVisualLocks
+local refreshMainTeamLock
 
 local function clampFrameHeight(desired)
 	local viewY = Camera and Camera.ViewportSize.Y or 720
@@ -678,6 +693,9 @@ local function switchTab(name)
 		tabButtons[tabName].BackgroundColor3 = active and Color3.fromRGB(0, 120, 215) or Color3.fromRGB(48, 48, 56)
 		tabButtons[tabName].TextColor3 = active and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(210, 210, 210)
 	end
+	if name == "Main" and refreshMainTeamLock then
+		refreshMainTeamLock()
+	end
 	if name == "Visual" and refreshTeamVisualLocks then
 		refreshTeamVisualLocks()
 	end
@@ -690,21 +708,31 @@ for _, spec in ipairs(tabSpecs) do
 	end))
 end
 
--- Deobfuscated-style nearest-Trapper Insta Steal state
 local stealMode = nil
 local stealDeadline = 0
 local lastStealFire = 0
 local lastStealTriggerTime = 0
 local activeStealTarget
+local activeStealBaitItem
 local sessionOriginCFrame
 local originLockActive = false
 local returningFromSteal = false
 
 local autoToggleBtn
 local burstBtn
+local mainLockBanner
 
 local function refreshStealButtons()
 	if not autoToggleBtn or not burstBtn then
+		return
+	end
+
+	local onRats = isOnTeam("Rats")
+	if not onRats then
+		autoToggleBtn.Text = "🔒 Auto Insta Steal (Rats Only)"
+		autoToggleBtn.BackgroundColor3 = Color3.fromRGB(52, 54, 62)
+		burstBtn.Text = "🔒 Insta Steal (Rats Only)"
+		burstBtn.BackgroundColor3 = Color3.fromRGB(52, 54, 62)
 		return
 	end
 
@@ -721,7 +749,7 @@ local function refreshStealButtons()
 	else
 		autoToggleBtn.Text = "🔴 Auto Insta Steal: OFF"
 		autoToggleBtn.BackgroundColor3 = Color3.fromRGB(115, 35, 35)
-		burstBtn.Text = "⚡ Insta Steal (Nearest Trapper)"
+		burstBtn.Text = "⚡ Insta Steal (Bait Model)"
 		burstBtn.BackgroundColor3 = Color3.fromRGB(45, 125, 60)
 	end
 end
@@ -769,6 +797,7 @@ local function stopSteal(shouldReturn)
 	stealMode = nil
 	stealDeadline = 0
 	activeStealTarget = nil
+	activeStealBaitItem = nil
 	refreshStealButtons()
 
 	if shouldReturn and instaTeleportEnabled and not scriptDestroyed and originToReturn and (prevMode == "burst" or prevMode == "toggle") then
@@ -784,19 +813,27 @@ local function teleportToTrapperEntry(entry)
 	if scriptDestroyed or not entry or not entry.player or isBlockedPlayer(entry.player) then
 		return
 	end
+	if not isOnTeam("Rats") then
+		notify("RATS TEAM ONLY")
+		return
+	end
 	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-	local targetHRP = entry.player.Character and entry.player.Character:FindFirstChild("HumanoidRootPart")
-	if not hrp or not targetHRP then
-		notify("NO TRAPPER HRP")
+	local _, baitCF = resolveTrapperBaitTarget(entry.player, getRuntimeFolder("Baits"))
+	if not hrp or not baitCF then
+		notify("NO BAIT MODEL FOUND")
 		return
 	end
 	hrp.AssemblyLinearVelocity = Vector3.zero
 	hrp.AssemblyAngularVelocity = Vector3.zero
-	hrp.CFrame = targetHRP.CFrame + Vector3.new(0, config.stealYOffset, 0)
+	hrp.CFrame = baitCF + Vector3.new(0, config.stealYOffset, 0)
 end
 
 local function startStealMode(mode, specificPlayer)
 	if scriptDestroyed then
+		return
+	end
+	if not isOnTeam("Rats") then
+		notify("RATS TEAM ONLY")
 		return
 	end
 	if stealMode ~= nil or returningFromSteal then
@@ -815,9 +852,9 @@ local function startStealMode(mode, specificPlayer)
 		return
 	end
 
-	local targetPlayer, targetHRP = findNearestTrapper(hrp.Position, specificPlayer)
-	if not targetPlayer or not targetHRP then
-		notify("NO TRAPPER FOUND")
+	local targetPlayer, baitItem, baitCF = findNearestTrapperBait(hrp.Position, specificPlayer)
+	if not targetPlayer or not baitCF then
+		notify("NO BAIT MODEL FOUND")
 		return
 	end
 
@@ -827,20 +864,35 @@ local function startStealMode(mode, specificPlayer)
 	end
 
 	activeStealTarget = targetPlayer
+	activeStealBaitItem = baitItem
 	lastStealTriggerTime = now
 	lastStealFire = 0
 	stealMode = mode
 	stealDeadline = (mode == "burst") and (now + config.stealBurstDuration) or math.huge
 	refreshStealButtons()
 
-	hrp.CFrame = targetHRP.CFrame + Vector3.new(0, config.stealYOffset, 0)
-	local prompt = findNearestProximityPrompt(hrp, config.promptSearchRadius)
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+	hrp.CFrame = baitCF + Vector3.new(0, config.stealYOffset, 0)
+	local prompt = findNearestProximityPrompt(hrp, baitItem, config.promptSearchRadius)
 	if prompt then
 		fireStealPrompt(prompt)
 	end
 end
 
 local mainPage = pages.Main
+
+mainLockBanner = Instance.new("TextLabel")
+mainLockBanner.LayoutOrder = 0
+mainLockBanner.Size = UDim2.new(1, 0, 0, 28)
+mainLockBanner.BackgroundColor3 = Color3.fromRGB(95, 35, 35)
+mainLockBanner.Text = "🔒 Main Tab Locked: Join Rats Team"
+mainLockBanner.TextColor3 = Color3.fromRGB(255, 225, 225)
+mainLockBanner.Font = Enum.Font.GothamBold
+mainLockBanner.TextSize = 11
+mainLockBanner.Visible = false
+mainLockBanner.Parent = mainPage
+Instance.new("UICorner", mainLockBanner).CornerRadius = UDim.new(0, 6)
 
 autoToggleBtn = Instance.new("TextButton")
 autoToggleBtn.LayoutOrder = 1
@@ -863,6 +915,10 @@ Instance.new("UICorner", burstBtn).CornerRadius = UDim.new(0, 8)
 refreshStealButtons()
 
 trackConnection(autoToggleBtn.MouseButton1Click:Connect(function()
+	if not isOnTeam("Rats") then
+		notify("RATS TEAM ONLY")
+		return
+	end
 	if stealMode == "toggle" then
 		stopSteal(true)
 	elseif stealMode == "burst" then
@@ -873,6 +929,10 @@ trackConnection(autoToggleBtn.MouseButton1Click:Connect(function()
 end))
 
 trackConnection(burstBtn.MouseButton1Click:Connect(function()
+	if not isOnTeam("Rats") then
+		notify("RATS TEAM ONLY")
+		return
+	end
 	if stealMode == "toggle" then
 		notify("TURN OFF AUTO INSTA STEAL FIRST")
 		return
@@ -887,7 +947,7 @@ local baitToggleBtn = Instance.new("TextButton")
 baitToggleBtn.LayoutOrder = 3
 baitToggleBtn.Size = UDim2.new(1, 0, 0, 26)
 baitToggleBtn.BackgroundColor3 = Color3.fromRGB(52, 52, 62)
-baitToggleBtn.Text = " ▼ Trapper List (0)"
+baitToggleBtn.Text = " ▼ Trapper Bait List (0)"
 baitToggleBtn.TextXAlignment = Enum.TextXAlignment.Left
 baitToggleBtn.TextColor3 = Color3.fromRGB(255, 225, 120)
 baitToggleBtn.Font = Enum.Font.GothamBold
@@ -972,7 +1032,7 @@ local lastBaitListDistances = {}
 
 local function updateBaitHeaderText()
 	local arrow = baitScrollOpen and "▼" or "▶"
-	baitToggleBtn.Text = string.format(" %s Trapper List (%d)", arrow, latestBaitCount)
+	baitToggleBtn.Text = string.format(" %s Trapper Bait List (%d)", arrow, latestBaitCount)
 end
 
 trackConnection(baitToggleBtn.MouseButton1Click:Connect(function()
@@ -981,6 +1041,18 @@ trackConnection(baitToggleBtn.MouseButton1Click:Connect(function()
 	updateBaitHeaderText()
 	resizeFrameToActiveTab()
 end))
+
+refreshMainTeamLock = function()
+	local onRats = isOnTeam("Rats")
+	if mainLockBanner then
+		mainLockBanner.Visible = not onRats
+		if not onRats then
+			local teamLabel = getTeamName()
+			mainLockBanner.Text = teamLabel ~= "" and string.format("🔒 Main Locked on %s (Rats Only)", teamLabel) or "🔒 Main Locked (Rats Only)"
+		end
+	end
+	refreshStealButtons()
+end
 
 local function refreshBaitList(force)
 	if scriptDestroyed then
@@ -1026,7 +1098,7 @@ local function refreshBaitList(force)
 		local emptyLbl = Instance.new("TextLabel")
 		emptyLbl.Size = UDim2.new(1, -8, 0, 26)
 		emptyLbl.BackgroundColor3 = Color3.fromRGB(32, 32, 38)
-		emptyLbl.Text = "No Trappers found"
+		emptyLbl.Text = "No Trapper baits found"
 		emptyLbl.TextColor3 = Color3.fromRGB(170, 170, 180)
 		emptyLbl.Font = Enum.Font.Gotham
 		emptyLbl.TextSize = 11
@@ -1034,6 +1106,8 @@ local function refreshBaitList(force)
 		Instance.new("UICorner", emptyLbl).CornerRadius = UDim.new(0, 6)
 		return
 	end
+
+	local onRats = isOnTeam("Rats")
 
 	for i, entry in ipairs(targets) do
 		local rowHolder = Instance.new("Frame")
@@ -1047,7 +1121,7 @@ local function refreshBaitList(force)
 		rowLbl.Position = UDim2.new(0, 6, 0, 0)
 		rowLbl.BackgroundTransparency = 1
 		rowLbl.TextXAlignment = Enum.TextXAlignment.Left
-		rowLbl.Text = string.format("#%d %s | %dm", i, entry.username, currentDistances[entry.player.UserId] or 0)
+		rowLbl.Text = string.format("#%d %s | %s | %dm", i, entry.modelName, entry.username, currentDistances[entry.player.UserId] or 0)
 		rowLbl.TextColor3 = Color3.fromRGB(240, 245, 255)
 		rowLbl.Font = Enum.Font.GothamBold
 		rowLbl.TextSize = 10
@@ -1057,8 +1131,8 @@ local function refreshBaitList(force)
 		local tpBtn = Instance.new("TextButton")
 		tpBtn.Size = UDim2.new(0, 40, 0, 24)
 		tpBtn.Position = UDim2.new(1, -96, 0.5, -12)
-		tpBtn.BackgroundColor3 = Color3.fromRGB(50, 110, 180)
-		tpBtn.Text = "TP"
+		tpBtn.BackgroundColor3 = onRats and Color3.fromRGB(50, 110, 180) or Color3.fromRGB(58, 60, 68)
+		tpBtn.Text = onRats and "TP" or "🔒"
 		tpBtn.TextColor3 = Color3.new(1, 1, 1)
 		tpBtn.Font = Enum.Font.GothamBold
 		tpBtn.TextSize = 10
@@ -1068,8 +1142,8 @@ local function refreshBaitList(force)
 		local stealRowBtn = Instance.new("TextButton")
 		stealRowBtn.Size = UDim2.new(0, 48, 0, 24)
 		stealRowBtn.Position = UDim2.new(1, -52, 0.5, -12)
-		stealRowBtn.BackgroundColor3 = Color3.fromRGB(45, 145, 70)
-		stealRowBtn.Text = "Steal"
+		stealRowBtn.BackgroundColor3 = onRats and Color3.fromRGB(45, 145, 70) or Color3.fromRGB(58, 60, 68)
+		stealRowBtn.Text = onRats and "Steal" or "🔒"
 		stealRowBtn.TextColor3 = Color3.new(1, 1, 1)
 		stealRowBtn.Font = Enum.Font.GothamBold
 		stealRowBtn.TextSize = 10
@@ -1082,6 +1156,10 @@ local function refreshBaitList(force)
 		end))
 
 		trackConnection(stealRowBtn.MouseButton1Click:Connect(function()
+			if not isOnTeam("Rats") then
+				notify("RATS TEAM ONLY")
+				return
+			end
 			if stealMode == "toggle" then
 				notify("TURN OFF AUTO INSTA STEAL FIRST")
 				return
@@ -1292,47 +1370,6 @@ end)
 addConfigBox(autoTrapList, 3, "Hold Time (s)", config.autoTrapHoldDuration, function(v)
 	config.autoTrapHoldDuration = math.clamp(v, 0.1, 10)
 end)
-
-local requestStateList = makeCollapsibleSection(farmingPage, "Farming", 5, "Request State List (2)", true, 82)
-
-local autoStateBtn = Instance.new("TextButton")
-autoStateBtn.LayoutOrder = 1
-autoStateBtn.Size = UDim2.new(1, 0, 0, 34)
-autoStateBtn.BackgroundColor3 = Color3.fromRGB(115, 35, 35)
-autoStateBtn.Text = "🔴 Auto State Change OFF"
-autoStateBtn.TextColor3 = Color3.new(1, 1, 1)
-autoStateBtn.Font = Enum.Font.GothamBold
-autoStateBtn.TextSize = 11
-autoStateBtn.Parent = requestStateList
-Instance.new("UICorner", autoStateBtn).CornerRadius = UDim.new(0, 6)
-
-local function setAutoStateChange(enabled)
-	autoStateChangeEnabled = enabled
-	if not autoStateChangeEnabled then
-		shieldEmptyActive = false
-	end
-	autoStateBtn.Text = autoStateChangeEnabled and "🟢 Auto State Change ON" or "🔴 Auto State Change OFF"
-	autoStateBtn.BackgroundColor3 = autoStateChangeEnabled and Color3.fromRGB(0, 165, 70) or Color3.fromRGB(115, 35, 35)
-end
-
-trackConnection(autoStateBtn.MouseButton1Click:Connect(function()
-	setAutoStateChange(not autoStateChangeEnabled)
-end))
-
-local stateTrueBtn = Instance.new("TextButton")
-stateTrueBtn.LayoutOrder = 2
-stateTrueBtn.Size = UDim2.new(1, 0, 0, 34)
-stateTrueBtn.BackgroundColor3 = Color3.fromRGB(45, 135, 85)
-stateTrueBtn.Text = "State Change (True)"
-stateTrueBtn.TextColor3 = Color3.new(1, 1, 1)
-stateTrueBtn.Font = Enum.Font.GothamBold
-stateTrueBtn.TextSize = 11
-stateTrueBtn.Parent = requestStateList
-Instance.new("UICorner", stateTrueBtn).CornerRadius = UDim.new(0, 6)
-
-trackConnection(stateTrueBtn.MouseButton1Click:Connect(function()
-	fireRequestStateChange({ true }, true)
-end))
 
 local configPage = pages.Configuration
 
@@ -1757,11 +1794,16 @@ trackConnection(LocalPlayer:GetPropertyChangedSignal("Team"):Connect(function()
 	if scriptDestroyed then
 		return
 	end
+	refreshMainTeamLock()
 	refreshTeamVisualLocks()
+	lastBaitListSignature = ""
+	refreshBaitList(true)
 	table.clear(ratTrapDwellStart)
 	table.clear(ratLastPos)
 	table.clear(ratLastMoveTime)
-	shieldEmptyActive = false
+	if not isOnTeam("Rats") and stealMode ~= nil then
+		stopSteal(false)
+	end
 	if not isOnTeam("Traps") and autoActivateTrapEnabled then
 		setAutoActivateTrap(false)
 	end
@@ -2004,8 +2046,6 @@ destroyAllScriptFeatures = function()
 	setAntiAfk(false)
 	setInstaTeleport(false)
 	setAutoActivateTrap(false)
-	setAutoStateChange(false)
-	table.clear(baitClaimExpiry)
 	table.clear(ratTrapDwellStart)
 	table.clear(ratLastPos)
 	table.clear(ratLastMoveTime)
@@ -2047,11 +2087,9 @@ trackConnection(LocalPlayer.CharacterAdded:Connect(function()
 		return
 	end
 	table.clear(savedPartCollisions)
-	table.clear(baitClaimExpiry)
 	table.clear(ratTrapDwellStart)
 	table.clear(ratLastPos)
 	table.clear(ratLastMoveTime)
-	shieldEmptyActive = false
 	originLockActive = false
 	sessionOriginCFrame = nil
 	returningFromSteal = false
@@ -2062,6 +2100,7 @@ trackConnection(LocalPlayer.CharacterAdded:Connect(function()
 	end
 end))
 
+refreshMainTeamLock()
 refreshEspButtons()
 switchTab("Main")
 refreshBaitList(true)
@@ -2151,13 +2190,12 @@ trackConnection(RunService.Heartbeat:Connect(function()
 
 	local now = os.clock()
 
-	if isOnTeam("Traps") and (autoActivateTrapEnabled or autoStateChangeEnabled) then
+	if isOnTeam("Traps") and autoActivateTrapEnabled then
 		local baitsFolder = getRuntimeFolder("Baits")
 		local charsFolder = getRuntimeFolder("Characters")
 		local ownBaitModel, ownBaitCF = findBaitForUserId(LocalPlayer.UserId, baitsFolder, true)
 		if ownBaitCF then
 			local activeIds = {}
-			local shieldRatInSnap = false
 			local readyRat
 			local readyChar
 
@@ -2179,10 +2217,6 @@ trackConnection(RunService.Heartbeat:Connect(function()
 						end
 
 						local isStill = (now - (ratLastMoveTime[plr.UserId] or now)) >= 0.08 and vel.Magnitude <= config.ratMoveSpeedThreshold
-
-						if inSnap and autoStateChangeEnabled and hasShieldAttribute(charModel, plr) then
-							shieldRatInSnap = true
-						end
 
 						if isCharacterRagdolled(charModel, plr) or not inSnap then
 							ratTrapDwellStart[plr.UserId] = nil
@@ -2209,29 +2243,25 @@ trackConnection(RunService.Heartbeat:Connect(function()
 				end
 			end
 
-			if autoStateChangeEnabled and shieldRatInSnap then
-				if not shieldEmptyActive then
-					shieldEmptyActive = true
-					fireRequestStateChange({}, true)
-				end
-			else
-				shieldEmptyActive = false
-				if autoActivateTrapEnabled and readyRat and (now - lastAutoTrapFire >= config.autoTrapCooldown) then
-					lastAutoTrapFire = now
-					ratTrapDwellStart[readyRat.UserId] = nil
-					fireOwnBaitSnap(ownBaitModel, ownBaitCF.Position, readyRat, readyChar)
-				end
+			if readyRat and (now - lastAutoTrapFire >= config.autoTrapCooldown) then
+				lastAutoTrapFire = now
+				ratTrapDwellStart[readyRat.UserId] = nil
+				fireOwnBaitSnap(ownBaitModel, ownBaitCF.Position, readyRat, readyChar)
 			end
 		else
-			shieldEmptyActive = false
 			table.clear(ratTrapDwellStart)
 		end
 	else
-		shieldEmptyActive = false
 		table.clear(ratTrapDwellStart)
 	end
 
 	if stealMode == nil or returningFromSteal then
+		return
+	end
+
+	if not isOnTeam("Rats") then
+		stopSteal(false)
+		notify("RATS TEAM ONLY")
 		return
 	end
 
@@ -2246,12 +2276,12 @@ trackConnection(RunService.Heartbeat:Connect(function()
 		return
 	end
 
-	local targetPlayer, targetHRP = findNearestTrapper(hrp.Position, activeStealTarget)
-	if not targetPlayer or not targetHRP then
-		targetPlayer, targetHRP = findNearestTrapper(hrp.Position, nil)
+	local targetPlayer, baitItem, baitCF = findNearestTrapperBait(hrp.Position, activeStealTarget)
+	if not targetPlayer or not baitCF then
+		targetPlayer, baitItem, baitCF = findNearestTrapperBait(hrp.Position, nil)
 	end
 
-	if not targetPlayer or not targetHRP then
+	if not targetPlayer or not baitCF then
 		if stealMode == "burst" then
 			stopSteal(true)
 		end
@@ -2259,13 +2289,14 @@ trackConnection(RunService.Heartbeat:Connect(function()
 	end
 
 	activeStealTarget = targetPlayer
+	activeStealBaitItem = baitItem
 	hrp.AssemblyLinearVelocity = Vector3.zero
 	hrp.AssemblyAngularVelocity = Vector3.zero
-	hrp.CFrame = targetHRP.CFrame + Vector3.new(0, config.stealYOffset, 0)
+	hrp.CFrame = baitCF + Vector3.new(0, config.stealYOffset, 0)
 
 	if now - lastStealFire >= config.stealFireInterval then
 		lastStealFire = now
-		local prompt = findNearestProximityPrompt(hrp, config.promptSearchRadius)
+		local prompt = findNearestProximityPrompt(hrp, baitItem, config.promptSearchRadius)
 		if prompt then
 			fireStealPrompt(prompt)
 		end
