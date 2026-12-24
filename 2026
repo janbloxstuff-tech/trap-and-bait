@@ -14,7 +14,7 @@ local BLOCKED_USERNAMES = {
 
 local config = {
 	stealYOffset = 1.5,
-	stealBurstDuration = 2,
+	stealBurstDuration = 1.5,
 	stealFireInterval = 0.03,
 	stealCooldown = 0.35,
 	maxStealRange = 5000,
@@ -377,27 +377,38 @@ local function findPromptInRoot(root, originPos, maxDist)
 	return bestPrompt
 end
 
-local function findNearestWorkspacePrompt(originPos, maxDist)
-	local bestDist = maxDist or 15
-	local bestPrompt
+local function resolveStealPrompt(baitModel, baitsFolder, runtimeChar, originPos)
+	local prompt = findPromptInRoot(baitModel, originPos, 45)
+	if prompt then
+		return prompt
+	end
 
-	for _, desc in ipairs(workspace:GetDescendants()) do
-		if desc:IsA("ProximityPrompt") and desc.Name ~= "GiftPrompt" and desc.Parent and desc.Parent:IsA("BasePart") then
-			local dist = (desc.Parent.Position - originPos).Magnitude
-			if dist < bestDist and dist <= (maxDist or 15) then
-				bestDist = dist
-				bestPrompt = desc
-			end
+	if baitModel and baitModel.Parent and baitModel.Parent ~= baitsFolder then
+		prompt = findPromptInRoot(baitModel.Parent, originPos, 45)
+		if prompt then
+			return prompt
 		end
 	end
 
-	return bestPrompt
+	prompt = findPromptInRoot(runtimeChar, originPos, 35)
+	if prompt then
+		return prompt
+	end
+
+	return findPromptInRoot(baitsFolder, originPos, 55)
 end
 
 local function fireStealPrompt(prompt)
 	if not prompt or not prompt.Parent or prompt.Name == "GiftPrompt" then
 		return false
 	end
+
+	pcall(function()
+		prompt.Enabled = true
+		if prompt.HoldDuration > 0 then
+			prompt.HoldDuration = 0
+		end
+	end)
 
 	if fireproximityprompt then
 		local ok = pcall(fireproximityprompt, prompt)
@@ -422,7 +433,7 @@ local function getBridgeRemote()
 	return nil
 end
 
-local function fireBridgeBatch(funcName, argsTable, tagByte)
+local function fireBridgeBatch(funcName, argsTable)
 	local dataRemote = getBridgeRemote()
 	if not dataRemote then
 		return false
@@ -432,19 +443,21 @@ local function fireBridgeBatch(funcName, argsTable, tagByte)
 			Function = funcName,
 			Args = argsTable or {},
 		},
-		tagByte or "\xEB",
+		"\xEB",
 	}
 	local ok = pcall(function()
 		dataRemote:FireServer(batchPayload)
 	end)
 	if not ok and fireserver then
-		ok = pcall(fireserver, dataRemote, batchPayload)
+		ok = pcall(function()
+			fireserver(dataRemote, batchPayload)
+		end)
 	end
 	return ok
 end
 
 local function fireOwnBaitSnap(ownBaitModel, ownBaitPos, targetRat, targetChar)
-	local sentRemote = fireBridgeBatch("RequestSnap", {}, "\xA2")
+	local sentRemote = fireBridgeBatch("RequestSnap", {})
 
 	local prompt = findPromptInRoot(ownBaitModel, ownBaitPos, 45)
 	if not prompt then
@@ -503,7 +516,7 @@ local function fireRequestStateChange(argsTable, bypassTeamCheck)
 		notify("PLAYERS TEAM ONLY")
 		return false
 	end
-	local ok = fireBridgeBatch("RequestStateChange", argsTable or {}, "\xEB")
+	local ok = fireBridgeBatch("RequestStateChange", argsTable or {})
 	if not ok then
 		notify("REMOTE NOT FOUND")
 	end
@@ -547,58 +560,6 @@ local function playerHasBait(plr, runtimeChar)
 	return attr == true
 end
 
-local function hasAnyTrapBait(baitsFolder, charsFolder)
-	baitsFolder = baitsFolder or getRuntimeFolder("Baits")
-	charsFolder = charsFolder or getRuntimeFolder("Characters")
-	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= LocalPlayer and not isBlockedPlayer(plr) and plr.Team and plr.Team.Name == "Traps" then
-			local runtimeChar = findRuntimeCharacterForPlayer(plr, charsFolder)
-			if playerHasBait(plr, runtimeChar) then
-				local baitModel, baitCFrame = findBaitForUserId(plr.UserId, baitsFolder, false)
-				if baitModel and baitCFrame then
-					return true
-				end
-			end
-		end
-	end
-	return false
-end
-
-local function findNearestTrapBaitTarget(originPos, preferredPlayer)
-	local baitsFolder = getRuntimeFolder("Baits")
-	local charsFolder = getRuntimeFolder("Characters")
-
-	if preferredPlayer and preferredPlayer ~= LocalPlayer and not isBlockedPlayer(preferredPlayer) and preferredPlayer.Team and preferredPlayer.Team.Name == "Traps" then
-		local rChar = findRuntimeCharacterForPlayer(preferredPlayer, charsFolder)
-		local baitModel, baitCFrame = findBaitForUserId(preferredPlayer.UserId, baitsFolder, false)
-		if playerHasBait(preferredPlayer, rChar) and baitModel and baitCFrame then
-			return preferredPlayer, baitModel, baitCFrame, rChar
-		end
-	end
-
-	local bestDist = math.huge
-	local bestPlr, bestBait, bestCF, bestChar
-
-	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= LocalPlayer and not isBlockedPlayer(plr) and plr.Team and plr.Team.Name == "Traps" then
-			local rChar = findRuntimeCharacterForPlayer(plr, charsFolder)
-			local baitModel, baitCFrame = findBaitForUserId(plr.UserId, baitsFolder, false)
-			if playerHasBait(plr, rChar) and baitModel and baitCFrame then
-				local dist = (baitCFrame.Position - originPos).Magnitude
-				if dist < bestDist then
-					bestDist = dist
-					bestPlr = plr
-					bestBait = baitModel
-					bestCF = baitCFrame
-					bestChar = rChar
-				end
-			end
-		end
-	end
-
-	return bestPlr, bestBait, bestCF, bestChar
-end
-
 local function collectBaitTargets(hrpPos, ignoreCooldowns)
 	local baitsFolder = getRuntimeFolder("Baits")
 	local charsFolder = getRuntimeFolder("Characters")
@@ -610,22 +571,20 @@ local function collectBaitTargets(hrpPos, ignoreCooldowns)
 			local runtimeChar = findRuntimeCharacterForPlayer(plr, charsFolder)
 			if playerHasBait(plr, runtimeChar) then
 				local baitModel, baitCFrame = findBaitForUserId(plr.UserId, baitsFolder, false)
-				if baitModel and baitCFrame then
-					local dist = (baitCFrame.Position - hrpPos).Magnitude
-					local baitKey = makeBaitKey(plr.UserId, baitModel)
-					if dist <= config.maxStealRange and (ignoreCooldowns or not isBaitClaimCoolingDown(baitKey, now)) then
-						usernameCache[plr.UserId] = plr.Name
-						table.insert(list, {
-							player = plr,
-							username = plr.Name,
-							runtimeChar = runtimeChar,
-							baitModel = baitModel,
-							baitCFrame = baitCFrame,
-							baitKey = baitKey,
-							dist = dist,
-							modelName = baitModel.Name,
-						})
-					end
+				local dist = baitCFrame and (baitCFrame.Position - hrpPos).Magnitude or math.huge
+				local baitKey = makeBaitKey(plr.UserId, baitModel)
+				if dist <= config.maxStealRange and (ignoreCooldowns or not isBaitClaimCoolingDown(baitKey, now)) then
+					usernameCache[plr.UserId] = plr.Name
+					table.insert(list, {
+						player = plr,
+						username = plr.Name,
+						runtimeChar = runtimeChar,
+						baitModel = baitModel,
+						baitCFrame = baitCFrame,
+						baitKey = baitKey,
+						dist = dist,
+						modelName = baitModel and baitModel.Name or (runtimeChar and runtimeChar.Name or plr.Name),
+					})
 				end
 			end
 		end
@@ -718,7 +677,6 @@ local minimized = false
 local frameVisible = true
 local destroyAllScriptFeatures
 local refreshTeamVisualLocks
-local refreshMainTeamLock
 
 local function clampFrameHeight(desired)
 	local viewY = Camera and Camera.ViewportSize.Y or 720
@@ -799,9 +757,6 @@ local function switchTab(name)
 		tabButtons[tabName].BackgroundColor3 = active and Color3.fromRGB(0, 120, 215) or Color3.fromRGB(48, 48, 56)
 		tabButtons[tabName].TextColor3 = active and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(210, 210, 210)
 	end
-	if name == "Main" and refreshMainTeamLock then
-		refreshMainTeamLock()
-	end
 	if name == "Visual" and refreshTeamVisualLocks then
 		refreshTeamVisualLocks()
 	end
@@ -816,27 +771,26 @@ end
 
 local stealMode = nil
 local stealDeadline = 0
+local lastStealFire = 0
 local lastStealTriggerTime = 0
 local activeStealTarget
+local activeStealBaitModel
 local activeStealBaitKey
+local activeStealCFrame
+local activeStealPrompt
+local activeTargetAcquiredAt = 0
 local sessionOriginCFrame
 local originLockActive = false
 local returningFromSteal = false
+local stackQueue = {}
+local stackQueueIndex = 1
+local lastStackRefresh = 0
 
 local autoToggleBtn
 local burstBtn
-local mainLockBanner
 
 local function refreshStealButtons()
 	if not autoToggleBtn or not burstBtn then
-		return
-	end
-
-	if not isOnTeam("Rats") then
-		autoToggleBtn.Text = "🔒 Auto Insta Steal (Rats Only)"
-		autoToggleBtn.BackgroundColor3 = Color3.fromRGB(52, 54, 62)
-		burstBtn.Text = "🔒 Insta Steal (Rats Only)"
-		burstBtn.BackgroundColor3 = Color3.fromRGB(52, 54, 62)
 		return
 	end
 
@@ -848,7 +802,7 @@ local function refreshStealButtons()
 	elseif stealMode == "burst" then
 		autoToggleBtn.Text = "🔒 Auto Insta Steal (Locked)"
 		autoToggleBtn.BackgroundColor3 = Color3.fromRGB(65, 65, 72)
-		burstBtn.Text = string.format("⚡ Bursting (%.1fs)...", config.stealBurstDuration)
+		burstBtn.Text = "⚡ Bursting (1.5s)..."
 		burstBtn.BackgroundColor3 = Color3.fromRGB(210, 140, 0)
 	else
 		autoToggleBtn.Text = "🔴 Auto Insta Steal: OFF"
@@ -901,7 +855,13 @@ local function stopSteal(shouldReturn)
 	stealMode = nil
 	stealDeadline = 0
 	activeStealTarget = nil
+	activeStealBaitModel = nil
 	activeStealBaitKey = nil
+	activeStealCFrame = nil
+	activeStealPrompt = nil
+	activeTargetAcquiredAt = 0
+	table.clear(stackQueue)
+	stackQueueIndex = 1
 	refreshStealButtons()
 
 	if shouldReturn and instaTeleportEnabled and not scriptDestroyed and originToReturn and (prevMode == "burst" or prevMode == "toggle") then
@@ -913,16 +873,126 @@ local function stopSteal(shouldReturn)
 	end
 end
 
+local function rebuildStackQueue(originPos, ignoreCooldowns)
+	table.clear(stackQueue)
+	stackQueueIndex = 1
+	local targets = collectBaitTargets(originPos, ignoreCooldowns)
+	for _, entry in ipairs(targets) do
+		table.insert(stackQueue, entry)
+	end
+	lastStackRefresh = os.clock()
+end
+
+local function advanceToNextBaitTarget(originPos)
+	activeStealTarget = nil
+	activeStealBaitModel = nil
+	activeStealBaitKey = nil
+	activeStealCFrame = nil
+	activeStealPrompt = nil
+	activeTargetAcquiredAt = 0
+
+	if stackQueueIndex > #stackQueue then
+		rebuildStackQueue(originPos, false)
+	end
+	if #stackQueue == 0 and stealMode == "toggle" then
+		rebuildStackQueue(originPos, true)
+	end
+end
+
+local function acquireStealTarget(specificEntry, saveReturn)
+	if scriptDestroyed then
+		return false
+	end
+	if not isOnTeam("Rats") then
+		notify("JOIN RATS TEAM")
+		return false
+	end
+
+	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		return false
+	end
+
+	local chosen = specificEntry
+	if not chosen then
+		if #stackQueue == 0 or stackQueueIndex > #stackQueue then
+			rebuildStackQueue(hrp.Position, false)
+		end
+		while stackQueueIndex <= #stackQueue do
+			local candidate = stackQueue[stackQueueIndex]
+			stackQueueIndex += 1
+			if candidate and candidate.player and not isBlockedPlayer(candidate.player) then
+				local cChar = candidate.runtimeChar or findRuntimeCharacterForPlayer(candidate.player, getRuntimeFolder("Characters"))
+				if playerHasBait(candidate.player, cChar) then
+					chosen = candidate
+					break
+				end
+			end
+		end
+	end
+
+	if not chosen or not chosen.player or isBlockedPlayer(chosen.player) then
+		return false
+	end
+
+	local charsFolder = getRuntimeFolder("Characters")
+	local baitsFolder = getRuntimeFolder("Baits")
+	local runtimeChar = chosen.runtimeChar or findRuntimeCharacterForPlayer(chosen.player, charsFolder)
+
+	if not playerHasBait(chosen.player, runtimeChar) then
+		return false
+	end
+
+	local baitModel, baitCFrame = chosen.baitModel, chosen.baitCFrame
+	if not baitModel or not baitCFrame then
+		baitModel, baitCFrame = findBaitForUserId(chosen.player.UserId, baitsFolder, false)
+	end
+	if not baitCFrame then
+		return false
+	end
+
+	if (baitCFrame.Position - hrp.Position).Magnitude > config.maxStealRange then
+		notify("OUT OF 5000 STUD RANGE")
+		return false
+	end
+
+	local giftPrompt = getGiftPrompt(runtimeChar)
+	if giftPrompt then
+		giftPrompt.Enabled = false
+	end
+
+	if saveReturn and instaTeleportEnabled and not originLockActive and not sessionOriginCFrame then
+		sessionOriginCFrame = hrp.CFrame
+		originLockActive = true
+	end
+
+	activeStealTarget = chosen.player
+	activeStealBaitModel = baitModel
+	activeStealBaitKey = chosen.baitKey or makeBaitKey(chosen.player.UserId, baitModel)
+	activeStealCFrame = baitCFrame
+	activeStealPrompt = resolveStealPrompt(baitModel, baitsFolder, runtimeChar, baitCFrame.Position)
+	activeTargetAcquiredAt = os.clock()
+	lastStealFire = 0
+
+	local snapPos = baitCFrame.Position + Vector3.new(0, config.stealYOffset, 0)
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+	hrp.CFrame = CFrame.new(snapPos)
+
+	if activeStealPrompt and fireStealPrompt(activeStealPrompt) then
+		markBaitClaimed(activeStealBaitKey, config.baitClaimCooldown)
+	end
+	lastStealFire = os.clock()
+
+	return true
+end
+
 local function teleportToBaitEntry(entry)
 	if scriptDestroyed or not entry or not entry.player or isBlockedPlayer(entry.player) then
 		return
 	end
 	if not isOnTeam("Rats") then
-		notify("RATS TEAM ONLY")
-		return
-	end
-	if not entry.player.Team or entry.player.Team.Name ~= "Traps" then
-		notify("TARGET NOT ON TRAPS")
+		notify("JOIN RATS TEAM")
 		return
 	end
 
@@ -936,7 +1006,7 @@ local function teleportToBaitEntry(entry)
 	local runtimeChar = entry.runtimeChar or findRuntimeCharacterForPlayer(entry.player, charsFolder)
 
 	if not playerHasBait(entry.player, runtimeChar) then
-		notify("TRAP HAS NO BAIT")
+		notify("TARGET HAS NO BAIT")
 		return
 	end
 
@@ -944,8 +1014,8 @@ local function teleportToBaitEntry(entry)
 	if not baitModel or not baitCFrame then
 		baitModel, baitCFrame = findBaitForUserId(entry.player.UserId, baitsFolder, false)
 	end
-	if not baitModel or not baitCFrame then
-		notify("TRAP HAS NO BAIT")
+	if not baitCFrame then
+		notify("NO ELIGIBLE BAIT TARGET")
 		return
 	end
 
@@ -961,15 +1031,11 @@ local function teleportToBaitEntry(entry)
 
 	hrp.AssemblyLinearVelocity = Vector3.zero
 	hrp.AssemblyAngularVelocity = Vector3.zero
-	hrp.CFrame = CFrame.new(baitCFrame.Position + Vector3.new(0, config.stealYOffset, 0))
+	hrp.CFrame = baitCFrame + Vector3.new(0, config.stealYOffset, 0)
 end
 
 local function startStealMode(mode, specificEntry)
 	if scriptDestroyed then
-		return
-	end
-	if not isOnTeam("Rats") then
-		notify("RATS TEAM ONLY")
 		return
 	end
 	if stealMode ~= nil or returningFromSteal then
@@ -983,70 +1049,32 @@ local function startStealMode(mode, specificEntry)
 		return
 	end
 
-	local baitsFolder = getRuntimeFolder("Baits")
-	local charsFolder = getRuntimeFolder("Characters")
-	if not hasAnyTrapBait(baitsFolder, charsFolder) then
-		notify("TRAP TEAM HAS NO BAIT")
-		return
-	end
-
 	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-	if not hrp then
-		return
-	end
-
-	local preferred = specificEntry and specificEntry.player or nil
-	local targetPlr, targetBait, targetBaitCF, targetChar = findNearestTrapBaitTarget(hrp.Position, preferred)
-	if not targetPlr or not targetBait or not targetBaitCF then
-		notify("TRAP TEAM HAS NO BAIT")
-		return
-	end
-
-	if (targetBaitCF.Position - hrp.Position).Magnitude > config.maxStealRange then
-		notify("OUT OF 5000 STUD RANGE")
-		return
-	end
-
-	if instaTeleportEnabled and not originLockActive and not sessionOriginCFrame then
+	if hrp and instaTeleportEnabled and not originLockActive and not sessionOriginCFrame then
 		sessionOriginCFrame = hrp.CFrame
 		originLockActive = true
 	end
 
-	local giftPrompt = getGiftPrompt(targetChar)
-	if giftPrompt then
-		giftPrompt.Enabled = false
+	if not specificEntry then
+		rebuildStackQueue(hrp and hrp.Position or Vector3.zero, false)
 	end
 
-	activeStealTarget = targetPlr
-	activeStealBaitKey = makeBaitKey(targetPlr.UserId, targetBait)
+	if not acquireStealTarget(specificEntry, true) then
+		notify("NO ELIGIBLE BAIT TARGET")
+		if mode == "burst" then
+			originLockActive = false
+			sessionOriginCFrame = nil
+		end
+		return
+	end
+
 	lastStealTriggerTime = now
 	stealMode = mode
 	stealDeadline = (mode == "burst") and (now + config.stealBurstDuration) or math.huge
 	refreshStealButtons()
-
-	hrp.AssemblyLinearVelocity = Vector3.zero
-	hrp.AssemblyAngularVelocity = Vector3.zero
-	hrp.CFrame = CFrame.new(targetBaitCF.Position + Vector3.new(0, config.stealYOffset, 0))
-	local prompt = findNearestWorkspacePrompt(hrp.Position, 15)
-	if prompt then
-		fireStealPrompt(prompt)
-		markBaitClaimed(activeStealBaitKey, config.baitClaimCooldown)
-	end
 end
 
 local mainPage = pages.Main
-
-mainLockBanner = Instance.new("TextLabel")
-mainLockBanner.LayoutOrder = 0
-mainLockBanner.Size = UDim2.new(1, 0, 0, 28)
-mainLockBanner.BackgroundColor3 = Color3.fromRGB(95, 35, 35)
-mainLockBanner.Text = "🔒 Main Tab Locked: Join Rats Team"
-mainLockBanner.TextColor3 = Color3.fromRGB(255, 225, 225)
-mainLockBanner.Font = Enum.Font.GothamBold
-mainLockBanner.TextSize = 11
-mainLockBanner.Visible = false
-mainLockBanner.Parent = mainPage
-Instance.new("UICorner", mainLockBanner).CornerRadius = UDim.new(0, 6)
 
 autoToggleBtn = Instance.new("TextButton")
 autoToggleBtn.LayoutOrder = 1
@@ -1069,10 +1097,6 @@ Instance.new("UICorner", burstBtn).CornerRadius = UDim.new(0, 8)
 refreshStealButtons()
 
 trackConnection(autoToggleBtn.MouseButton1Click:Connect(function()
-	if not isOnTeam("Rats") then
-		notify("RATS TEAM ONLY")
-		return
-	end
 	if stealMode == "toggle" then
 		stopSteal(true)
 	elseif stealMode == "burst" then
@@ -1083,10 +1107,6 @@ trackConnection(autoToggleBtn.MouseButton1Click:Connect(function()
 end))
 
 trackConnection(burstBtn.MouseButton1Click:Connect(function()
-	if not isOnTeam("Rats") then
-		notify("RATS TEAM ONLY")
-		return
-	end
 	if stealMode == "toggle" then
 		notify("TURN OFF AUTO INSTA STEAL FIRST")
 		return
@@ -1196,18 +1216,6 @@ trackConnection(baitToggleBtn.MouseButton1Click:Connect(function()
 	resizeFrameToActiveTab()
 end))
 
-refreshMainTeamLock = function()
-	local onRats = isOnTeam("Rats")
-	if mainLockBanner then
-		mainLockBanner.Visible = not onRats
-		if not onRats then
-			local teamLabel = getTeamName()
-			mainLockBanner.Text = teamLabel ~= "" and string.format("🔒 Main Locked on %s (Rats Only)", teamLabel) or "🔒 Main Locked (Rats Only)"
-		end
-	end
-	refreshStealButtons()
-end
-
 local function refreshBaitList(force)
 	if scriptDestroyed then
 		return
@@ -1261,8 +1269,6 @@ local function refreshBaitList(force)
 		return
 	end
 
-	local onRats = isOnTeam("Rats")
-
 	for i, entry in ipairs(targets) do
 		local rowHolder = Instance.new("Frame")
 		rowHolder.Size = UDim2.new(1, -8, 0, 32)
@@ -1285,8 +1291,8 @@ local function refreshBaitList(force)
 		local tpBtn = Instance.new("TextButton")
 		tpBtn.Size = UDim2.new(0, 40, 0, 24)
 		tpBtn.Position = UDim2.new(1, -96, 0.5, -12)
-		tpBtn.BackgroundColor3 = onRats and Color3.fromRGB(50, 110, 180) or Color3.fromRGB(58, 60, 68)
-		tpBtn.Text = onRats and "TP" or "🔒"
+		tpBtn.BackgroundColor3 = Color3.fromRGB(50, 110, 180)
+		tpBtn.Text = "TP"
 		tpBtn.TextColor3 = Color3.new(1, 1, 1)
 		tpBtn.Font = Enum.Font.GothamBold
 		tpBtn.TextSize = 10
@@ -1296,8 +1302,8 @@ local function refreshBaitList(force)
 		local stealRowBtn = Instance.new("TextButton")
 		stealRowBtn.Size = UDim2.new(0, 48, 0, 24)
 		stealRowBtn.Position = UDim2.new(1, -52, 0.5, -12)
-		stealRowBtn.BackgroundColor3 = onRats and Color3.fromRGB(45, 145, 70) or Color3.fromRGB(58, 60, 68)
-		stealRowBtn.Text = onRats and "Steal" or "🔒"
+		stealRowBtn.BackgroundColor3 = Color3.fromRGB(45, 145, 70)
+		stealRowBtn.Text = "Steal"
 		stealRowBtn.TextColor3 = Color3.new(1, 1, 1)
 		stealRowBtn.Font = Enum.Font.GothamBold
 		stealRowBtn.TextSize = 10
@@ -1310,10 +1316,6 @@ local function refreshBaitList(force)
 		end))
 
 		trackConnection(stealRowBtn.MouseButton1Click:Connect(function()
-			if not isOnTeam("Rats") then
-				notify("RATS TEAM ONLY")
-				return
-			end
 			if stealMode == "toggle" then
 				notify("TURN OFF AUTO INSTA STEAL FIRST")
 				return
@@ -1571,7 +1573,6 @@ local configPage = pages.Configuration
 local stealConfigList = makeCollapsibleSection(configPage, "Configuration", 1, "Steal List (4)", true, 154)
 addConfigBox(stealConfigList, 1, "Burst Duration (s)", config.stealBurstDuration, function(v)
 	config.stealBurstDuration = math.clamp(v, 0.25, 10)
-	refreshStealButtons()
 end)
 addConfigBox(stealConfigList, 2, "Steal Cooldown (s)", config.stealCooldown, function(v)
 	config.stealCooldown = math.clamp(v, 0.05, 5)
@@ -1989,17 +1990,11 @@ trackConnection(LocalPlayer:GetPropertyChangedSignal("Team"):Connect(function()
 	if scriptDestroyed then
 		return
 	end
-	refreshMainTeamLock()
 	refreshTeamVisualLocks()
-	lastBaitListSignature = ""
-	refreshBaitList(true)
 	table.clear(ratTrapDwellStart)
 	table.clear(ratLastPos)
 	table.clear(ratLastMoveTime)
 	shieldEmptyActive = false
-	if not isOnTeam("Rats") and stealMode ~= nil then
-		stopSteal(false)
-	end
 	if not isOnTeam("Traps") and autoActivateTrapEnabled then
 		setAutoActivateTrap(false)
 	end
@@ -2300,7 +2295,6 @@ trackConnection(LocalPlayer.CharacterAdded:Connect(function()
 	end
 end))
 
-refreshMainTeamLock()
 refreshEspButtons()
 switchTab("Main")
 refreshBaitList(true)
@@ -2334,41 +2328,6 @@ trackConnection(RunService.RenderStepped:Connect(function(dt)
 	local humanoid = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
 	if not hrp or not humanoid then
 		return
-	end
-
-	if stealMode ~= nil and not returningFromSteal then
-		if stealMode == "burst" and os.clock() >= stealDeadline then
-			stopSteal(true)
-		elseif not isOnTeam("Rats") then
-			stopSteal(false)
-			notify("RATS TEAM ONLY")
-		else
-			local baitsFolder = getRuntimeFolder("Baits")
-			local charsFolder = getRuntimeFolder("Characters")
-			if not hasAnyTrapBait(baitsFolder, charsFolder) then
-				stopSteal(stealMode == "burst")
-				notify("TRAP TEAM HAS NO BAIT")
-			else
-				local targetPlr, targetBait, targetBaitCF, targetChar = findNearestTrapBaitTarget(hrp.Position, activeStealTarget)
-				if targetPlr and targetBait and targetBaitCF then
-					activeStealTarget = targetPlr
-					local giftPrompt = getGiftPrompt(targetChar)
-					if giftPrompt then
-						giftPrompt.Enabled = false
-					end
-					hrp.AssemblyLinearVelocity = Vector3.zero
-					hrp.AssemblyAngularVelocity = Vector3.zero
-					hrp.CFrame = CFrame.new(targetBaitCF.Position + Vector3.new(0, config.stealYOffset, 0))
-					local prompt = findNearestWorkspacePrompt(hrp.Position, 15)
-					if prompt then
-						fireStealPrompt(prompt)
-						markBaitClaimed(makeBaitKey(targetPlr.UserId, targetBait), config.baitClaimCooldown)
-					end
-				elseif stealMode == "burst" then
-					stopSteal(true)
-				end
-			end
-		end
 	end
 
 	if flyEnabled and flyBodyVelocity and flyBodyGyro then
@@ -2432,8 +2391,6 @@ trackConnection(RunService.Heartbeat:Connect(function()
 		if ownBaitCF then
 			local activeIds = {}
 			local shieldRatInSnap = false
-			local ratInSnap
-			local ratInSnapChar
 			local readyRat
 			local readyChar
 
@@ -2458,11 +2415,6 @@ trackConnection(RunService.Heartbeat:Connect(function()
 
 						if inSnap and autoStateChangeEnabled and hasShieldAttribute(charModel, plr) then
 							shieldRatInSnap = true
-						end
-
-						if not isCharacterRagdolled(charModel, plr) and inSnap and not ratInSnap then
-							ratInSnap = plr
-							ratInSnapChar = charModel
 						end
 
 						if isCharacterRagdolled(charModel, plr) or not inSnap then
@@ -2497,10 +2449,10 @@ trackConnection(RunService.Heartbeat:Connect(function()
 				end
 			else
 				shieldEmptyActive = false
-				if autoActivateTrapEnabled and ratInSnap and (now - lastAutoTrapFire >= config.autoTrapCooldown) then
+				if autoActivateTrapEnabled and readyRat and (now - lastAutoTrapFire >= config.autoTrapCooldown) then
 					lastAutoTrapFire = now
-					ratTrapDwellStart[ratInSnap.UserId] = nil
-					fireOwnBaitSnap(ownBaitModel, ownBaitCF.Position, ratInSnap, ratInSnapChar or readyChar)
+					ratTrapDwellStart[readyRat.UserId] = nil
+					fireOwnBaitSnap(ownBaitModel, ownBaitCF.Position, readyRat, readyChar)
 				end
 			end
 		else
@@ -2510,6 +2462,89 @@ trackConnection(RunService.Heartbeat:Connect(function()
 	else
 		shieldEmptyActive = false
 		table.clear(ratTrapDwellStart)
+	end
+
+	if stealMode == nil or returningFromSteal then
+		return
+	end
+
+	if stealMode == "burst" and now >= stealDeadline then
+		stopSteal(true)
+		return
+	end
+
+	if not isOnTeam("Rats") then
+		stopSteal(false)
+		notify("JOIN RATS TEAM")
+		return
+	end
+
+	if activeStealTarget and isBlockedPlayer(activeStealTarget) then
+		advanceToNextBaitTarget(Vector3.zero)
+		return
+	end
+
+	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		stopSteal(false)
+		return
+	end
+
+	local charsFolder = getRuntimeFolder("Characters")
+	local baitsFolder = getRuntimeFolder("Baits")
+
+	if now - lastStackRefresh >= 0.4 then
+		rebuildStackQueue(hrp.Position, false)
+	end
+
+	local currentChar = activeStealTarget and findRuntimeCharacterForPlayer(activeStealTarget, charsFolder)
+	local currentHasBait = activeStealTarget and playerHasBait(activeStealTarget, currentChar)
+
+	if not activeStealTarget or not currentHasBait or (now - activeTargetAcquiredAt >= config.baitClaimCooldown and isBaitClaimCoolingDown(activeStealBaitKey, now)) then
+		advanceToNextBaitTarget(hrp.Position)
+		if not acquireStealTarget(nil, false) then
+			if stealMode == "toggle" then
+				rebuildStackQueue(hrp.Position, true)
+				acquireStealTarget(nil, false)
+			elseif stealMode == "burst" then
+				stopSteal(true)
+			end
+		end
+		return
+	end
+
+	local giftPrompt = getGiftPrompt(currentChar)
+	if giftPrompt then
+		giftPrompt.Enabled = false
+	end
+
+	local latestBaitModel, latestBaitCFrame = findBaitForUserId(activeStealTarget.UserId, baitsFolder, false)
+	if latestBaitCFrame then
+		if (latestBaitCFrame.Position - hrp.Position).Magnitude > config.maxStealRange then
+			advanceToNextBaitTarget(hrp.Position)
+			return
+		end
+		activeStealBaitModel = latestBaitModel
+		activeStealBaitKey = makeBaitKey(activeStealTarget.UserId, latestBaitModel)
+		activeStealCFrame = latestBaitCFrame
+	end
+
+	local snapPos
+	if activeStealCFrame then
+		snapPos = activeStealCFrame.Position + Vector3.new(0, config.stealYOffset, 0)
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+		hrp.CFrame = CFrame.new(snapPos)
+	end
+
+	if now - lastStealFire >= config.stealFireInterval then
+		lastStealFire = now
+		if not activeStealPrompt or not activeStealPrompt.Parent then
+			activeStealPrompt = resolveStealPrompt(activeStealBaitModel, baitsFolder, currentChar, hrp.Position)
+		end
+		if activeStealPrompt and fireStealPrompt(activeStealPrompt) then
+			markBaitClaimed(activeStealBaitKey, config.baitClaimCooldown)
+		end
 	end
 end))
 
