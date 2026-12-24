@@ -558,6 +558,23 @@ local function playerHasBait(plr, runtimeChar)
 	return attr == true
 end
 
+local function hasAnyTrapBait(baitsFolder, charsFolder)
+	baitsFolder = baitsFolder or getRuntimeFolder("Baits")
+	charsFolder = charsFolder or getRuntimeFolder("Characters")
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and not isBlockedPlayer(plr) and plr.Team and plr.Team.Name == "Traps" then
+			local runtimeChar = findRuntimeCharacterForPlayer(plr, charsFolder)
+			if playerHasBait(plr, runtimeChar) then
+				local baitModel, baitCFrame = findBaitForUserId(plr.UserId, baitsFolder, false)
+				if baitModel and baitCFrame then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
 local function collectBaitTargets(hrpPos, ignoreCooldowns)
 	local baitsFolder = getRuntimeFolder("Baits")
 	local charsFolder = getRuntimeFolder("Characters")
@@ -569,20 +586,22 @@ local function collectBaitTargets(hrpPos, ignoreCooldowns)
 			local runtimeChar = findRuntimeCharacterForPlayer(plr, charsFolder)
 			if playerHasBait(plr, runtimeChar) then
 				local baitModel, baitCFrame = findBaitForUserId(plr.UserId, baitsFolder, false)
-				local dist = baitCFrame and (baitCFrame.Position - hrpPos).Magnitude or math.huge
-				local baitKey = makeBaitKey(plr.UserId, baitModel)
-				if dist <= config.maxStealRange and (ignoreCooldowns or not isBaitClaimCoolingDown(baitKey, now)) then
-					usernameCache[plr.UserId] = plr.Name
-					table.insert(list, {
-						player = plr,
-						username = plr.Name,
-						runtimeChar = runtimeChar,
-						baitModel = baitModel,
-						baitCFrame = baitCFrame,
-						baitKey = baitKey,
-						dist = dist,
-						modelName = baitModel and baitModel.Name or (runtimeChar and runtimeChar.Name or plr.Name),
-					})
+				if baitModel and baitCFrame then
+					local dist = (baitCFrame.Position - hrpPos).Magnitude
+					local baitKey = makeBaitKey(plr.UserId, baitModel)
+					if dist <= config.maxStealRange and (ignoreCooldowns or not isBaitClaimCoolingDown(baitKey, now)) then
+						usernameCache[plr.UserId] = plr.Name
+						table.insert(list, {
+							player = plr,
+							username = plr.Name,
+							runtimeChar = runtimeChar,
+							baitModel = baitModel,
+							baitCFrame = baitCFrame,
+							baitKey = baitKey,
+							dist = dist,
+							modelName = baitModel.Name,
+						})
+					end
 				end
 			end
 		end
@@ -905,9 +924,6 @@ local function advanceToNextBaitTarget(originPos)
 	if stackQueueIndex > #stackQueue then
 		rebuildStackQueue(originPos, false)
 	end
-	if #stackQueue == 0 and stealMode == "toggle" then
-		rebuildStackQueue(originPos, true)
-	end
 end
 
 local function acquireStealTarget(specificEntry, saveReturn)
@@ -924,6 +940,12 @@ local function acquireStealTarget(specificEntry, saveReturn)
 		return false
 	end
 
+	local charsFolder = getRuntimeFolder("Characters")
+	local baitsFolder = getRuntimeFolder("Baits")
+	if not hasAnyTrapBait(baitsFolder, charsFolder) then
+		return false
+	end
+
 	local chosen = specificEntry
 	if not chosen then
 		if #stackQueue == 0 or stackQueueIndex > #stackQueue then
@@ -932,11 +954,16 @@ local function acquireStealTarget(specificEntry, saveReturn)
 		while stackQueueIndex <= #stackQueue do
 			local candidate = stackQueue[stackQueueIndex]
 			stackQueueIndex += 1
-			if candidate and candidate.player and not isBlockedPlayer(candidate.player) then
-				local cChar = candidate.runtimeChar or findRuntimeCharacterForPlayer(candidate.player, getRuntimeFolder("Characters"))
+			if candidate and candidate.player and not isBlockedPlayer(candidate.player) and candidate.player.Team and candidate.player.Team.Name == "Traps" then
+				local cChar = candidate.runtimeChar or findRuntimeCharacterForPlayer(candidate.player, charsFolder)
 				if playerHasBait(candidate.player, cChar) then
-					chosen = candidate
-					break
+					local bModel, bCF = findBaitForUserId(candidate.player.UserId, baitsFolder, false)
+					if bModel and bCF then
+						candidate.baitModel = bModel
+						candidate.baitCFrame = bCF
+						chosen = candidate
+						break
+					end
 				end
 			end
 		end
@@ -945,11 +972,11 @@ local function acquireStealTarget(specificEntry, saveReturn)
 	if not chosen or not chosen.player or isBlockedPlayer(chosen.player) then
 		return false
 	end
+	if not chosen.player.Team or chosen.player.Team.Name ~= "Traps" then
+		return false
+	end
 
-	local charsFolder = getRuntimeFolder("Characters")
-	local baitsFolder = getRuntimeFolder("Baits")
 	local runtimeChar = chosen.runtimeChar or findRuntimeCharacterForPlayer(chosen.player, charsFolder)
-
 	if not playerHasBait(chosen.player, runtimeChar) then
 		return false
 	end
@@ -958,7 +985,7 @@ local function acquireStealTarget(specificEntry, saveReturn)
 	if not baitModel or not baitCFrame then
 		baitModel, baitCFrame = findBaitForUserId(chosen.player.UserId, baitsFolder, false)
 	end
-	if not baitCFrame then
+	if not baitModel or not baitCFrame then
 		return false
 	end
 
@@ -1006,6 +1033,10 @@ local function teleportToBaitEntry(entry)
 		notify("RATS TEAM ONLY")
 		return
 	end
+	if not entry.player.Team or entry.player.Team.Name ~= "Traps" then
+		notify("TARGET NOT ON TRAPS")
+		return
+	end
 
 	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
 	if not hrp then
@@ -1017,7 +1048,7 @@ local function teleportToBaitEntry(entry)
 	local runtimeChar = entry.runtimeChar or findRuntimeCharacterForPlayer(entry.player, charsFolder)
 
 	if not playerHasBait(entry.player, runtimeChar) then
-		notify("TARGET HAS NO BAIT")
+		notify("TRAP HAS NO BAIT")
 		return
 	end
 
@@ -1025,8 +1056,8 @@ local function teleportToBaitEntry(entry)
 	if not baitModel or not baitCFrame then
 		baitModel, baitCFrame = findBaitForUserId(entry.player.UserId, baitsFolder, false)
 	end
-	if not baitCFrame then
-		notify("NO ELIGIBLE BAIT TARGET")
+	if not baitModel or not baitCFrame then
+		notify("TRAP HAS NO BAIT")
 		return
 	end
 
@@ -1064,6 +1095,13 @@ local function startStealMode(mode, specificEntry)
 		return
 	end
 
+	local baitsFolder = getRuntimeFolder("Baits")
+	local charsFolder = getRuntimeFolder("Characters")
+	if not hasAnyTrapBait(baitsFolder, charsFolder) then
+		notify("TRAP TEAM HAS NO BAIT")
+		return
+	end
+
 	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
 	if hrp and instaTeleportEnabled and not originLockActive and not sessionOriginCFrame then
 		sessionOriginCFrame = hrp.CFrame
@@ -1075,7 +1113,7 @@ local function startStealMode(mode, specificEntry)
 	end
 
 	if not acquireStealTarget(specificEntry, true) then
-		notify("NO ELIGIBLE BAIT TARGET")
+		notify("TRAP TEAM HAS NO BAIT")
 		if mode == "burst" then
 			originLockActive = false
 			sessionOriginCFrame = nil
@@ -2561,12 +2599,19 @@ trackConnection(RunService.Heartbeat:Connect(function()
 	local charsFolder = getRuntimeFolder("Characters")
 	local baitsFolder = getRuntimeFolder("Baits")
 
+	if not hasAnyTrapBait(baitsFolder, charsFolder) then
+		stopSteal(stealMode == "burst")
+		notify("TRAP TEAM HAS NO BAIT")
+		return
+	end
+
 	if now - lastStackRefresh >= 0.4 then
 		rebuildStackQueue(hrp.Position, false)
 	end
 
 	local currentChar = activeStealTarget and findRuntimeCharacterForPlayer(activeStealTarget, charsFolder)
-	local currentHasBait = activeStealTarget and playerHasBait(activeStealTarget, currentChar)
+	local targetOnTraps = activeStealTarget and activeStealTarget.Team and activeStealTarget.Team.Name == "Traps"
+	local currentHasBait = activeStealTarget and targetOnTraps and playerHasBait(activeStealTarget, currentChar)
 
 	if not activeStealTarget or not currentHasBait or (now - activeTargetAcquiredAt >= config.baitClaimCooldown and isBaitClaimCoolingDown(activeStealBaitKey, now)) then
 		advanceToNextBaitTarget(hrp.Position)
@@ -2587,22 +2632,22 @@ trackConnection(RunService.Heartbeat:Connect(function()
 	end
 
 	local latestBaitModel, latestBaitCFrame = findBaitForUserId(activeStealTarget.UserId, baitsFolder, false)
-	if latestBaitCFrame then
-		if (latestBaitCFrame.Position - hrp.Position).Magnitude > config.maxStealRange then
-			advanceToNextBaitTarget(hrp.Position)
-			return
-		end
-		activeStealBaitModel = latestBaitModel
-		activeStealBaitKey = makeBaitKey(activeStealTarget.UserId, latestBaitModel)
-		activeStealCFrame = latestBaitCFrame
+	if not latestBaitModel or not latestBaitCFrame then
+		advanceToNextBaitTarget(hrp.Position)
+		return
 	end
+	if (latestBaitCFrame.Position - hrp.Position).Magnitude > config.maxStealRange then
+		advanceToNextBaitTarget(hrp.Position)
+		return
+	end
+	activeStealBaitModel = latestBaitModel
+	activeStealBaitKey = makeBaitKey(activeStealTarget.UserId, latestBaitModel)
+	activeStealCFrame = latestBaitCFrame
 
-	if activeStealCFrame then
-		local snapPos = activeStealCFrame.Position + Vector3.new(0, config.stealYOffset, 0)
-		hrp.AssemblyLinearVelocity = Vector3.zero
-		hrp.AssemblyAngularVelocity = Vector3.zero
-		hrp.CFrame = CFrame.new(snapPos)
-	end
+	local snapPos = activeStealCFrame.Position + Vector3.new(0, config.stealYOffset, 0)
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+	hrp.CFrame = CFrame.new(snapPos)
 
 	if now - lastStealFire >= config.stealFireInterval then
 		lastStealFire = now
