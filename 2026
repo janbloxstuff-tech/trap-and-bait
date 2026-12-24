@@ -564,42 +564,39 @@ local function hasAnyTrapBait(baitsFolder, charsFolder)
 	return false
 end
 
-local function findNearestTrapTarget(originPos, preferredPlayer)
+local function findNearestTrapBaitTarget(originPos, preferredPlayer)
 	local baitsFolder = getRuntimeFolder("Baits")
 	local charsFolder = getRuntimeFolder("Characters")
 
 	if preferredPlayer and preferredPlayer ~= LocalPlayer and not isBlockedPlayer(preferredPlayer) and preferredPlayer.Team and preferredPlayer.Team.Name == "Traps" then
 		local rChar = findRuntimeCharacterForPlayer(preferredPlayer, charsFolder)
-		local hrp = preferredPlayer.Character and preferredPlayer.Character:FindFirstChild("HumanoidRootPart")
 		local baitModel, baitCFrame = findBaitForUserId(preferredPlayer.UserId, baitsFolder, false)
-		if playerHasBait(preferredPlayer, rChar) and baitModel and baitCFrame and hrp then
-			return preferredPlayer, hrp, rChar, baitModel, baitCFrame
+		if playerHasBait(preferredPlayer, rChar) and baitModel and baitCFrame then
+			return preferredPlayer, baitModel, baitCFrame, rChar
 		end
 	end
 
 	local bestDist = math.huge
-	local bestPlr, bestHRP, bestChar, bestBait, bestCF
+	local bestPlr, bestBait, bestCF, bestChar
 
 	for _, plr in ipairs(Players:GetPlayers()) do
 		if plr ~= LocalPlayer and not isBlockedPlayer(plr) and plr.Team and plr.Team.Name == "Traps" then
 			local rChar = findRuntimeCharacterForPlayer(plr, charsFolder)
-			local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 			local baitModel, baitCFrame = findBaitForUserId(plr.UserId, baitsFolder, false)
-			if playerHasBait(plr, rChar) and baitModel and baitCFrame and hrp then
-				local dist = (hrp.Position - originPos).Magnitude
+			if playerHasBait(plr, rChar) and baitModel and baitCFrame then
+				local dist = (baitCFrame.Position - originPos).Magnitude
 				if dist < bestDist then
 					bestDist = dist
 					bestPlr = plr
-					bestHRP = hrp
-					bestChar = rChar
 					bestBait = baitModel
 					bestCF = baitCFrame
+					bestChar = rChar
 				end
 			end
 		end
 	end
 
-	return bestPlr, bestHRP, bestChar, bestBait, bestCF
+	return bestPlr, bestBait, bestCF, bestChar
 end
 
 local function collectBaitTargets(hrpPos, ignoreCooldowns)
@@ -952,9 +949,7 @@ local function teleportToBaitEntry(entry)
 		return
 	end
 
-	local targetHRP = entry.player.Character and entry.player.Character:FindFirstChild("HumanoidRootPart")
-	local refPos = targetHRP and targetHRP.Position or baitCFrame.Position
-	if (refPos - hrp.Position).Magnitude > config.maxStealRange then
+	if (baitCFrame.Position - hrp.Position).Magnitude > config.maxStealRange then
 		notify("OUT OF 5000 STUD RANGE")
 		return
 	end
@@ -964,11 +959,9 @@ local function teleportToBaitEntry(entry)
 		giftPrompt.Enabled = false
 	end
 
-	if targetHRP then
-		hrp.CFrame = targetHRP.CFrame + Vector3.new(0, 2, 0)
-	else
-		hrp.CFrame = CFrame.new(baitCFrame.Position + Vector3.new(0, config.stealYOffset, 0))
-	end
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+	hrp.CFrame = CFrame.new(baitCFrame.Position + Vector3.new(0, config.stealYOffset, 0))
 end
 
 local function startStealMode(mode, specificEntry)
@@ -1003,13 +996,13 @@ local function startStealMode(mode, specificEntry)
 	end
 
 	local preferred = specificEntry and specificEntry.player or nil
-	local targetPlr, targetHRP, targetChar, targetBait, targetCF = findNearestTrapTarget(hrp.Position, preferred)
-	if not targetPlr or not targetHRP then
+	local targetPlr, targetBait, targetBaitCF, targetChar = findNearestTrapBaitTarget(hrp.Position, preferred)
+	if not targetPlr or not targetBait or not targetBaitCF then
 		notify("TRAP TEAM HAS NO BAIT")
 		return
 	end
 
-	if (targetHRP.Position - hrp.Position).Magnitude > config.maxStealRange then
+	if (targetBaitCF.Position - hrp.Position).Magnitude > config.maxStealRange then
 		notify("OUT OF 5000 STUD RANGE")
 		return
 	end
@@ -1031,7 +1024,9 @@ local function startStealMode(mode, specificEntry)
 	stealDeadline = (mode == "burst") and (now + config.stealBurstDuration) or math.huge
 	refreshStealButtons()
 
-	hrp.CFrame = targetHRP.CFrame + Vector3.new(0, 2, 0)
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+	hrp.CFrame = CFrame.new(targetBaitCF.Position + Vector3.new(0, config.stealYOffset, 0))
 	local prompt = findNearestWorkspacePrompt(hrp.Position, 15)
 	if prompt then
 		fireStealPrompt(prompt)
@@ -2354,14 +2349,16 @@ trackConnection(RunService.RenderStepped:Connect(function(dt)
 				stopSteal(stealMode == "burst")
 				notify("TRAP TEAM HAS NO BAIT")
 			else
-				local targetPlr, targetHRP, targetChar, targetBait = findNearestTrapTarget(hrp.Position, activeStealTarget)
-				if targetPlr and targetHRP then
+				local targetPlr, targetBait, targetBaitCF, targetChar = findNearestTrapBaitTarget(hrp.Position, activeStealTarget)
+				if targetPlr and targetBait and targetBaitCF then
 					activeStealTarget = targetPlr
 					local giftPrompt = getGiftPrompt(targetChar)
 					if giftPrompt then
 						giftPrompt.Enabled = false
 					end
-					hrp.CFrame = targetHRP.CFrame + Vector3.new(0, 2, 0)
+					hrp.AssemblyLinearVelocity = Vector3.zero
+					hrp.AssemblyAngularVelocity = Vector3.zero
+					hrp.CFrame = CFrame.new(targetBaitCF.Position + Vector3.new(0, config.stealYOffset, 0))
 					local prompt = findNearestWorkspacePrompt(hrp.Position, 15)
 					if prompt then
 						fireStealPrompt(prompt)
