@@ -2440,11 +2440,7 @@ trackConnection(RunService.Heartbeat:Connect(function()
 	end
 
 	if activeStealTarget and isBlockedPlayer(activeStealTarget) then
-		if stealMode == "burst" then
-			stopSteal(true)
-		else
-			advanceToNextBaitTarget(Vector3.zero)
-		end
+		advanceToNextBaitTarget(Vector3.zero)
 		return
 	end
 
@@ -2457,7 +2453,7 @@ trackConnection(RunService.Heartbeat:Connect(function()
 	local charsFolder = getRuntimeFolder("Characters")
 	local baitsFolder = getRuntimeFolder("Baits")
 
-	if stealMode == "toggle" and (now - lastStackRefresh >= 0.4) then
+	if now - lastStackRefresh >= 0.4 then
 		rebuildStackQueue(hrp.Position, false)
 	end
 
@@ -2465,15 +2461,13 @@ trackConnection(RunService.Heartbeat:Connect(function()
 	local currentHasBait = activeStealTarget and playerHasBait(activeStealTarget, currentChar)
 
 	if not activeStealTarget or not currentHasBait or (now - activeTargetAcquiredAt >= config.baitClaimCooldown and isBaitClaimCoolingDown(activeStealBaitKey, now)) then
-		if stealMode == "burst" then
-			stopSteal(true)
-			return
-		end
 		advanceToNextBaitTarget(hrp.Position)
 		if not acquireStealTarget(nil, false) then
 			if stealMode == "toggle" then
 				rebuildStackQueue(hrp.Position, true)
 				acquireStealTarget(nil, false)
+			elseif stealMode == "burst" then
+				stopSteal(true)
 			end
 		end
 		return
@@ -2487,11 +2481,7 @@ trackConnection(RunService.Heartbeat:Connect(function()
 	local latestBaitModel, latestBaitCFrame = findBaitForUserId(activeStealTarget.UserId, baitsFolder, false)
 	if latestBaitCFrame then
 		if (latestBaitCFrame.Position - hrp.Position).Magnitude > config.maxStealRange then
-			if stealMode == "burst" then
-				stopSteal(true)
-			else
-				advanceToNextBaitTarget(hrp.Position)
-			end
+			advanceToNextBaitTarget(hrp.Position)
 			return
 		end
 		activeStealBaitModel = latestBaitModel
